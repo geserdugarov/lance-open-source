@@ -1,0 +1,27 @@
+# Versions and compatibility
+
+Several version numbers appear in a distributed build. A worker using the
+`16.0.0-beta.6` library can open **dataset version 42**,
+read a **2.2 data file** and return index metadata with `dataset_version=42`.
+The next manifest can publish that segment while retaining its build version.
+
+| Identity | Where to find it | What it describes |
+| --- | --- | --- |
+| Library release | [Workspace version](../../Cargo.toml) | The Rust and binding APIs available to the process. The guides describe a development revision. |
+| Dataset snapshot | [Manifest](../../rust/lance-table/src/format/manifest.rs) | The schema, fragments, deletions and index segments visible at a version of a particular table and branch. |
+| Data file version | [File-version selectors and codecs](../../rust/lance-file/src/version.rs) | The exact encoding a reader uses for a file. The manifest also records the write format for the dataset. |
+| Table feature flags | [Table format versioning](../../docs/src/format/table/versioning.md) | Features a client must understand to read or write this manifest, including stable row IDs and fragment reuse. |
+| Index version and build version | [Index metadata](../../rust/lance-table/src/format/index.rs) | `index_version` identifies the index layout. `dataset_version` records the source snapshot of the segment. Its UUID identifies the physical payload. |
+
+At this revision `stable` resolves to file format 2.2 and `next` resolves to
+unstable 2.3. The writer resolves a selector before persisting it. Upgrading
+the library preserves the recorded write format of existing datasets. A
+compaction with an explicit output file version can rewrite selected files
+while the dataset keeps its default write version. [File format versioning](../../docs/src/format/file/versioning.md) · [Compaction options](../../rust/lance-table-runtime/src/optimize/planning.rs)
+
+Stable file formats have a compatibility contract. The file format guide
+records a specific reader caveat for full-zip fixed-size lists whose inner
+values are all null. Experimental 2.3 encodings can change between builds.
+Table feature flags apply independently of the data file version. A worker
+that can decode a 2.2 file still needs to understand the manifest features
+that determine which rows are visible. [File compatibility caveats](../../docs/src/format/file/versioning.md#compatibility-caveats) · [Reader and writer flags](../../docs/src/format/table/versioning.md)
