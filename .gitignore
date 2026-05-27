@@ -134,3 +134,15 @@ docs/src/community/project-specific/namespace-impls.md
 docs/src/community/project-specific/ray.md
 docs/src/community/project-specific/spark.md
 docs/src/community/project-specific/trino.md
+
+# Local agent state
+/.codex
+/.codex-*
+/.claude/*
+# Keep the repository's skill links visible to Git.
+!/.claude/skills/
+/.develop-review-loop/
+
+# Local scratch data and analysis reports
+/tmp
+/.ast-metrics-report/
