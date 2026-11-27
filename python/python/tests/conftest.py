@@ -1,11 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The Lance Authors
+import importlib.util
 import os
 import sys
 import tempfile
+from pathlib import Path
 from typing import Optional
 
 import pytest
+
+# The distributed scan benchmark tests import `ci_benchmarks` from this
+# checkout, also when `lance` comes from an installed wheel that ships only
+# `lance`. Appending keeps the installed `lance` ahead of the checkout's sources.
+if importlib.util.find_spec("ci_benchmarks") is None:
+    sys.path.append(str(Path(__file__).resolve().parents[1]))
 
 
 class ProgressRecorder:
