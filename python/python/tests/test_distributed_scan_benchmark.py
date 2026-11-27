@@ -1,0 +1,716 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright The Lance Authors
+
+"""Fixtures and case configuration of the distributed scan benchmark."""
+
+import multiprocessing
+import os
+import shutil
+import subprocess
+import sys
+from functools import partial
+from pathlib import Path, PurePosixPath, PureWindowsPath
+
+import lance
+import numpy as np
+import pyarrow as pa
+import pyarrow.compute as pc
+import pytest
+from ci_benchmarks.distributed_scan import fixtures
+from ci_benchmarks.distributed_scan.config import (
+    BATCH_SIZE_MAX,
+    CPU_THREADS_MAX,
+    FRAGMENT_ROWS_MAX,
+    FRAGMENTS_MAX,
+    IO_THREADS_MAX,
+    ROWS_MAX,
+    TRANSPORT_CAPACITY_MAX,
+    FixtureSpec,
+    PoolConfig,
+    QuerySpec,
+    RunConfig,
+)
+from ci_benchmarks.distributed_scan.fixtures import (
+    fixture_name,
+    fragment_sizes,
+    generate_rows,
+    get_fixture,
+)
+
+# Five fragments: one large and four small, the first three indexed, with
+# scattered deletions, NULL keys and payloads, and repeated keys.
+SKEWED_PARTIAL = FixtureSpec(4000, "skewed", "partial", "sparse", fragments=5)
+
+
+@pytest.fixture(scope="module")
+def data_dir(tmp_path_factory):
+    return tmp_path_factory.mktemp("distributed_scan")
+
+
+@pytest.fixture(scope="module")
+def skewed_partial(data_dir):
+    return get_fixture(data_dir, SKEWED_PARTIAL)
+
+
+@pytest.mark.parametrize(
+    ("spec", "expected"),
+    [
+        (FixtureSpec(10, "tiny", "absent", "none", fragments=4), [3, 3, 2, 2]),
+        (FixtureSpec(9, "large", "absent", "none"), [5, 4]),
+        (SKEWED_PARTIAL, [2000, 500, 500, 500, 500]),
+    ],
+    ids=["tiny", "large", "skewed"],
+)
+def test_fragment_sizes(spec, expected):
+    assert fragment_sizes(spec) == expected
+    assert spec.largest_fragment_rows == max(expected)
+
+
+def test_generated_rows_do_not_depend_on_chunk_boundaries():
+    assert generate_rows(0, 200).slice(70).equals(generate_rows(70, 200))
+
+
+@pytest.mark.parametrize(
+    "row_id",
+    [(2**63 - 1) // 7919 + 1, ROWS_MAX - 1],
+    ids=["key_product_beyond_int64", "last_id"],
+)
+def test_generated_values_follow_the_documented_formulas(row_id):
+    (row,) = generate_rows(row_id, row_id + 1).to_pylist()
+    length = (row_id * 37) % 97
+    letters = "".join(chr(ord("a") + (row_id + k) % 26) for k in range(length))
+    assert row == {
+        "id": row_id,
+        "key": None if row_id % 23 == 0 else (row_id * 7919) % 1000,
+        "payload": None if row_id % 31 == 0 else letters,
+    }
+
+
+def test_fixture_is_described_and_reused(data_dir, skewed_partial):
+    info = skewed_partial
+    assert info.uri == str(data_dir.resolve() / fixture_name(SKEWED_PARTIAL))
+    assert info.fragment_rows == [2000, 500, 500, 500, 500]
+    assert info.indexed_fragment_ids == info.fragment_ids[:3]
+    assert info.removed_fragment_ids == []
+    assert info.deleted_rows == len(range(3, 4000, 101))
+    assert info.live_rows == 4000 - info.deleted_rows
+    assert get_fixture(data_dir, SKEWED_PARTIAL) == info
+
+    table = lance.dataset(info.uri, version=info.version).to_table()
+    keys = table["key"]
+    assert keys.null_count > 0
+    assert len(keys.unique()) < len(keys)
+    payload = table["payload"]
+    assert payload.null_count > 0
+    lengths = pc.utf8_length(payload)
+    assert (pc.min(lengths).as_py(), pc.max(lengths).as_py()) == (0, 96)
+
+
+def test_fixture_is_generated_and_validated_in_bounded_batches(tmp_path, monkeypatch):
+    # Row generation, deletion accounting and the index comparison's buffers
+    # are the per-row work.
+    batch_rows = []
+    rows_for_ids, deleted = fixtures._rows_for_ids, fixtures._deleted
+    id_chunks = fixtures._id_chunks
+
+    def recorded_rows(ids):
+        batch_rows.append(len(ids))
+        return rows_for_ids(ids)
+
+    def recorded_deleted(spec, ids):
+        batch_rows.append(len(ids))
+        return deleted(spec, ids)
+
+    def recorded_chunks(scanner):
+        for chunk in id_chunks(scanner):
+            batch_rows.append((chunk if chunk.base is None else chunk.base).size)
+            yield chunk
+
+    monkeypatch.setattr(fixtures, "BATCH_ROWS", 7)
+    monkeypatch.setattr(fixtures, "_rows_for_ids", recorded_rows)
+    monkeypatch.setattr(fixtures, "_deleted", recorded_deleted)
+    monkeypatch.setattr(fixtures, "_id_chunks", recorded_chunks)
+    # Batches of 7 rows straddle the boundaries of the 10-row fragments.
+    spec = FixtureSpec(40, "tiny", "partial", "sparse", fragments=4)
+    fixture = get_fixture(tmp_path, spec)
+    assert fixture.fragment_rows == [10, 10, 10, 10]
+    assert (fixture.deleted_rows, fixture.live_rows) == (1, 39)
+    assert batch_rows and max(batch_rows) <= 7
+
+
+def test_fragment_removed_by_deletions_is_accounted(tmp_path):
+    # Row 3 is the only row of the last fragment.
+    spec = FixtureSpec(4, "tiny", "complete", "sparse", fragments=4)
+    fixture = get_fixture(tmp_path, spec)
+    assert fixture.removed_fragment_ids == [3]
+    assert fixture.fragment_ids == fixture.indexed_fragment_ids == [0, 1, 2]
+    assert (fixture.deleted_rows, fixture.live_rows) == (1, 3)
+    # The index still lists the removed fragment, which coverage must ignore.
+    (index,) = lance.dataset(fixture.uri).describe_indices()
+    assert 3 in {i for segment in index.segments for i in segment.fragment_ids}
+    assert get_fixture(tmp_path, spec) == fixture
+
+
+def _rewrite_payload_into_its_own_files(uri):
+    # Same values under the same name, but a second data file per fragment.
+    dataset = lance.dataset(uri)
+    dataset.add_columns({"copied_payload": "payload"})
+    dataset.drop_columns(["payload"])
+    dataset.alter_columns({"path": "copied_payload", "name": "payload"})
+
+
+def _rewrite(uri, data_storage_version, payload_metadata=None):
+    """Write the same rows, fragments, version and config in other files."""
+    config = lance.dataset(uri).config()
+    shutil.rmtree(uri)
+    rows = generate_rows(0, 2000)
+    if payload_metadata is not None:
+        column = rows.schema.get_field_index("payload")
+        field = rows.schema.field(column).with_metadata(payload_metadata)
+        rows = rows.set_column(column, field, rows.column(column))
+    dataset = lance.write_dataset(
+        rows,
+        uri,
+        max_rows_per_file=1000,
+        data_storage_version=data_storage_version,
+    )
+    if payload_metadata is not None:
+        # The metadata only steered the writer; without it only the files differ.
+        dataset.update_field_metadata({"payload": {}}, replace=True)
+    dataset.update_config(config)
+
+
+def _replace_with_partial_coverage(uri):
+    # Identical rows, fragments and index definition; only coverage differs.
+    partial_spec = FixtureSpec(2000, "large", "partial", "none")
+    partial = get_fixture(Path(uri).parent / "partial", partial_spec)
+    shutil.rmtree(uri)
+    shutil.copytree(partial.uri, uri)
+
+
+def _replace_key_index_with_id_index(uri):
+    dataset = lance.dataset(uri)
+    dataset.drop_index("key_idx")
+    dataset.create_scalar_index("id", "BTREE", name="key_idx")
+
+
+def _replace_index_files(uri, remap_keys, record_fingerprint=False):
+    """Overwrite key_idx's files with a valid BTree built from remapped keys."""
+
+    def index_path(dataset):
+        (segment,) = dataset.describe_indices()[0].segments
+        return Path(dataset.uri) / "_indices" / str(segment.uuid)
+
+    rows = generate_rows(0, 2000)
+    keys = remap_keys(rows["key"])
+    other_rows = rows.set_column(1, rows.schema.field("key"), keys)
+    other_uri = Path(uri).parent / "other.lance"
+    other = lance.write_dataset(other_rows, other_uri, max_rows_per_file=1000)
+    other.create_scalar_index("key", "BTREE", name="key_idx")
+    dataset = lance.dataset(uri)
+    shutil.copytree(index_path(other), index_path(dataset), dirs_exist_ok=True)
+    if record_fingerprint:
+        dataset.update_config(fixtures._generation_record(dataset))
+
+
+def _shallow_clone_with_local_copies(uri):
+    # Local copies of every data file do not stop the clone from reading the
+    # backing dataset's files through its base path.
+    backing = Path(uri).rename(Path(uri).parent / "backing.lance")
+    dataset = lance.dataset(backing)
+    dataset.shallow_clone(uri, dataset.version)
+    shutil.copytree(backing / "data", Path(uri) / "data")
+
+
+def _move_data_behind_a_symlink(uri):
+    # Before lance#12258, Lance reads the same bytes through the link, but a
+    # cold run's cache drop does not follow it.
+    data = Path(uri) / "data"
+    moved = data.rename(Path(uri).parent / "moved-data")
+    data.symlink_to(moved, target_is_directory=True)
+
+
+def _swap_keys_100_and_101(keys):
+    # No benchmark predicate tells these two keys apart.
+    swapped = pc.if_else(pc.equal(keys, 101), 100, keys)
+    return pc.if_else(pc.equal(keys, 100), 101, swapped)
+
+
+def _rewrite_with_rows_3_and_4_swapped(uri):
+    # Deleting row 3 hides the swap from the live values, counts and coverage.
+    shutil.rmtree(uri)
+    order = np.arange(2000)
+    order[[3, 4]] = [4, 3]
+    rows = generate_rows(0, 2000).take(pa.array(order))
+    dataset = lance.write_dataset(rows, uri, max_rows_per_file=1000)
+    dataset.create_scalar_index("key", "BTREE", name="key_idx")
+    dataset.delete("id % 101 = 3")
+
+
+@pytest.mark.parametrize(
+    ("coverage", "deletions", "tamper", "message"),
+    [
+        (
+            "partial",
+            "none",
+            lambda uri: lance.dataset(uri).delete("id = 0"),
+            "fragments",
+        ),
+        (
+            "partial",
+            "sparse",
+            _rewrite_payload_into_its_own_files,
+            r"data files of fragments \[0, 1\] are not one Lance 2.2 file",
+        ),
+        (
+            "absent",
+            "none",
+            partial(_rewrite, data_storage_version="2.0"),
+            r"fragment 0 has \(fields, format\) \[\(\[0, 1, 2\], '2.0'\)\]",
+        ),
+        # The rows decode identically, but a scan reads about 3x the bytes.
+        (
+            "absent",
+            "none",
+            partial(
+                _rewrite,
+                data_storage_version="2.2",
+                payload_metadata={"lance-encoding:compression": "none"},
+            ),
+            "data files differ from the fingerprint",
+        ),
+        # Metadata-only commits leave every file in place but rewrite the
+        # manifest that opening the pinned version reads.
+        (
+            "complete",
+            "sparse",
+            lambda uri: lance.dataset(uri).update_metadata({"note": "x" * 4096}),
+            r"latest version \d+ is not the generated version",
+        ),
+        (
+            "absent",
+            "none",
+            lambda uri: lance.dataset(uri).update_config({"note": "x"}),
+            r"latest version \d+ is not the generated version",
+        ),
+        (
+            "absent",
+            "none",
+            _shallow_clone_with_local_copies,
+            # Since lance#12258, Lance itself refuses to open the clone.
+            r"(base paths \['.*backing.lance'\] outside the fixture directory"
+            r"|opening it failed: .*backing.lance is outside dataset)",
+        ),
+        (
+            "absent",
+            "none",
+            _move_data_behind_a_symlink,
+            r"1 symbolic links inside the fixture directory, starting with \['data'\]",
+        ),
+        # The files are untouched, but every scanned batch carries the metadata.
+        (
+            "absent",
+            "none",
+            lambda uri: lance.dataset(uri).update_field_metadata(
+                {"payload": {"description": "x" * 4096}}
+            ),
+            "schema",
+        ),
+        (
+            "complete",
+            "none",
+            _replace_with_partial_coverage,
+            r"indexed fragments \[0\] != expected \[0, 1\]",
+        ),
+        (
+            "absent",
+            "none",
+            lambda uri: lance.dataset(uri).create_scalar_index(
+                "key", "BTREE", name="extra"
+            ),
+            "indices",
+        ),
+        ("complete", "none", _replace_key_index_with_id_index, "indices"),
+        (
+            "complete",
+            "sparse",
+            _rewrite_with_rows_3_and_4_swapped,
+            "ids 0..999 are not at their row addresses",
+        ),
+        (
+            "absent",
+            "none",
+            lambda uri: shutil.rmtree(Path(uri) / "_versions"),
+            "opening it failed: .*_versions",
+        ),
+        (
+            "partial",
+            "none",
+            lambda uri: shutil.rmtree(Path(uri) / "_indices"),
+            # Only the error type: its message is worded by the platform.
+            "reading it failed: FileNotFoundError: ",
+        ),
+        (
+            "absent",
+            "sparse",
+            lambda uri: next((Path(uri) / "data").glob("*.lance")).unlink(),
+            "reading it failed: .*Not found",
+        ),
+        (
+            "complete",
+            "none",
+            partial(_replace_index_files, remap_keys=_swap_keys_100_and_101),
+            "index files differ from the fingerprint",
+        ),
+        # Even with a matching fingerprint, the cases' answers must hold.
+        (
+            "complete",
+            "none",
+            partial(
+                _replace_index_files,
+                remap_keys=lambda keys: pc.add(keys, 1),
+                record_fingerprint=True,
+            ),
+            "'key = 17' through key_idx returns other rows",
+        ),
+    ],
+    ids=[
+        "extra_deletion",
+        "payload_in_its_own_files",
+        "other_file_format",
+        "uncompressed_payload",
+        "table_metadata",
+        "config_entry",
+        "shallow_clone",
+        "data_behind_a_symlink",
+        "payload_field_metadata",
+        "partial_coverage_for_complete",
+        "unexpected_index",
+        "index_on_other_column",
+        "deleted_row_offset",
+        "missing_manifests",
+        "missing_index_files",
+        "missing_data_file",
+        "index_with_swapped_keys",
+        "fingerprinted_index_with_shifted_keys",
+    ],
+)
+def test_fixture_rejects_a_changed_dataset(
+    tmp_path, coverage, deletions, tamper, message
+):
+    spec = FixtureSpec(2000, "large", coverage, deletions)
+    tamper(get_fixture(tmp_path, spec).uri)
+    with pytest.raises(ValueError, match=f"does not match .*{message}") as raised:
+        get_fixture(tmp_path, spec)
+    # A read failure keeps the read error as the cause; a mismatch has none.
+    text = str(raised.value)
+    is_read_failure = "opening it failed: " in text or "reading it failed: " in text
+    assert (raised.value.__cause__ is not None) == is_read_failure
+
+
+def test_fingerprints_do_not_depend_on_the_path_separator(tmp_path):
+    (tmp_path / "data").mkdir()
+    (tmp_path / "data" / "part.lance").write_bytes(b"fixture bytes")
+    posix = PurePosixPath("data", "part.lance")
+    windows = PureWindowsPath("data", "part.lance")
+    assert fixtures._sha256(tmp_path, [posix]) == fixtures._sha256(tmp_path, [windows])
+
+
+def test_fixture_rejects_an_index_a_case_cannot_search(tmp_path, monkeypatch):
+    spec = FixtureSpec(2000, "large", "complete", "none")
+    get_fixture(tmp_path, spec)
+    # key_idx still covers every fragment, but Lance plans this predicate as a
+    # flat scan, which would answer it correctly while measuring no index.
+    monkeypatch.setitem(fixtures.SCANS, "selective", "key + 1 = 18")
+    with pytest.raises(ValueError, match=r"'key \+ 1 = 18' is not answered through"):
+        get_fixture(tmp_path, spec)
+
+
+INT64 = np.iinfo(np.int64)
+
+
+@pytest.mark.parametrize(
+    ("column", "values", "message"),
+    [
+        ("key", [999] * 10, "ids 0..9 differ from the generator"),
+        # Adjacent differences of these IDs overflow int64.
+        (
+            "id",
+            [0, INT64.max, INT64.min, -1, 4, 5, 6, 7, 8, 9],
+            "ids 0..9 after -1 are not the fixture's live ids in order",
+        ),
+    ],
+    ids=["values", "ids"],
+)
+def test_fixture_rejects_unrelated_contents_of_the_same_shape(
+    tmp_path, column, values, message
+):
+    spec = FixtureSpec(10, "large", "absent", "none", fragments=1)
+    rows = generate_rows(0, 10)
+    index = rows.schema.get_field_index(column)
+    unrelated = rows.set_column(index, rows.schema.field(index), pa.array(values))
+    lance.write_dataset(unrelated, tmp_path / fixture_name(spec))
+    with pytest.raises(ValueError, match=message):
+        get_fixture(tmp_path, spec)
+
+
+def test_fixture_published_concurrently_is_reused(tmp_path, monkeypatch):
+    spec = FixtureSpec(10, "large", "absent", "none")
+    write_fixture = fixtures._write_fixture
+    published = []
+
+    def publish_while_staging(path, spec):
+        monkeypatch.setattr(fixtures, "_write_fixture", write_fixture)
+        published.append(get_fixture(tmp_path, spec))
+        write_fixture(path, spec)
+
+    monkeypatch.setattr(fixtures, "_write_fixture", publish_while_staging)
+    assert get_fixture(tmp_path, spec) == published[0]
+    assert [path.name for path in tmp_path.iterdir()] == [fixture_name(spec)]
+
+
+def test_partial_coverage_needs_covered_and_uncovered_fragments(tmp_path):
+    # Deleting row 3 removes the only uncovered fragment, [3].
+    spec = FixtureSpec(4, "skewed", "partial", "sparse", fragments=3)
+    with pytest.raises(ValueError, match=r"leave 2 of 2 live fragments indexed"):
+        get_fixture(tmp_path, spec)
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    ("projection", "columns"),
+    [("narrow", ["key"]), ("variable_width", ["id", "key", "payload"])],
+    ids=["narrow", "variable_width"],
+)
+@pytest.mark.parametrize(
+    ("scan", "predicate", "min_fraction", "max_fraction"),
+    [
+        ("full", None, 1.0, 1.0),
+        ("selective", pc.field("key") == 17, 1e-4, 0.01),
+        ("broad", pc.field("key") >= 50, 0.9, 0.95),
+        ("empty", pc.field("key") < 0, 0.0, 0.0),
+    ],
+    ids=["full", "selective", "broad", "empty"],
+)
+def test_query_cases_select_the_documented_rows(
+    skewed_partial, scan, predicate, min_fraction, max_fraction, projection, columns
+):
+    query = QuerySpec(scan, projection)
+    live = pa.array(np.arange(SKEWED_PARTIAL.rows) % 101 != 3)
+    expected = generate_rows(0, SKEWED_PARTIAL.rows).filter(live)
+    live_rows = expected.num_rows
+    if predicate is not None:
+        expected = expected.filter(predicate)
+    expected = expected.select(columns)
+    dataset = lance.dataset(skewed_partial.uri, version=skewed_partial.version)
+    actual = dataset.to_table(columns=query.columns, filter=query.filter)
+    assert actual.column_names == columns
+    order = [(column, "ascending") for column in columns]
+    assert actual.sort_by(order).equals(expected.sort_by(order))
+    assert min_fraction <= actual.num_rows / live_rows <= max_fraction
+
+
+@pytest.mark.parametrize(
+    ("make_config", "message"),
+    [
+        pytest.param(
+            lambda: PoolConfig(workers=0), "workers must be >= 1", id="workers"
+        ),
+        pytest.param(
+            lambda: PoolConfig(workers=True), "workers must be an integer", id="bool"
+        ),
+        pytest.param(
+            lambda: PoolConfig(local_concurrency=0),
+            "local_concurrency must be >= 1",
+            id="local_concurrency",
+        ),
+        pytest.param(
+            lambda: PoolConfig(lance_cpu_threads=0),
+            "lance_cpu_threads must be >= 1",
+            id="lance_threads",
+        ),
+        pytest.param(
+            lambda: PoolConfig(transport_capacity=0),
+            "transport_capacity must be >= 1",
+            id="transport",
+        ),
+        pytest.param(
+            lambda: PoolConfig(transport_capacity=TRANSPORT_CAPACITY_MAX + 1),
+            f"transport_capacity must be <= {TRANSPORT_CAPACITY_MAX}",
+            id="transport_beyond_semaphore",
+        ),
+        pytest.param(
+            lambda: PoolConfig(lance_cpu_threads=CPU_THREADS_MAX + 1),
+            f"lance_cpu_threads must be <= {CPU_THREADS_MAX}",
+            id="cpu_threads_beyond_runtime",
+        ),
+        pytest.param(
+            lambda: PoolConfig(lance_io_threads=IO_THREADS_MAX + 1),
+            f"lance_io_threads must be <= {IO_THREADS_MAX}",
+            id="io_threads_beyond_scheduler",
+        ),
+        pytest.param(
+            lambda: PoolConfig(start_timeout_s=float("nan")),
+            "start_timeout_s must be a finite number",
+            id="nan_start_timeout",
+        ),
+        pytest.param(
+            lambda: PoolConfig(start_timeout_s=10**400),
+            r"start_timeout_s must be .* <= threading.TIMEOUT_MAX",
+            id="start_timeout_beyond_float",
+        ),
+        pytest.param(
+            lambda: RunConfig(concurrent_queries=0),
+            "concurrent_queries must be >= 1",
+            id="concurrent_queries",
+        ),
+        pytest.param(
+            lambda: RunConfig(warmup_queries=-1),
+            "warmup_queries must be >= 0",
+            id="warmup_queries",
+        ),
+        pytest.param(
+            lambda: RunConfig(verify="yes"), "verify must be a bool", id="verify"
+        ),
+        pytest.param(
+            lambda: RunConfig(cache_state="lukewarm"),
+            "cache_state must be one of",
+            id="cache_state",
+        ),
+        pytest.param(lambda: RunConfig(arm="prepared"), "arm must be one of", id="arm"),
+        pytest.param(
+            lambda: RunConfig(close_after_batches=0),
+            "close_after_batches must be >= 1",
+            id="close_after_batches",
+        ),
+        pytest.param(
+            lambda: RunConfig(idle_timeout_s=float("inf")),
+            "idle_timeout_s must be a finite number",
+            id="infinite_idle_timeout",
+        ),
+        pytest.param(
+            lambda: QuerySpec("everything", "narrow"), "scan must be one of", id="scan"
+        ),
+        pytest.param(
+            lambda: QuerySpec([], "narrow"),
+            r"scan must be one of \['broad', 'empty', 'full', 'selective'\], got \[\]",
+            id="unhashable_scan",
+        ),
+        pytest.param(
+            lambda: QuerySpec("full", "wide"), "projection must be one of", id="columns"
+        ),
+        pytest.param(
+            lambda: QuerySpec("full", "narrow", batch_size=0),
+            "batch_size must be >= 1",
+            id="batch_size",
+        ),
+        pytest.param(
+            lambda: QuerySpec("full", "narrow", batch_size=BATCH_SIZE_MAX + 1),
+            f"batch_size must be <= {BATCH_SIZE_MAX}",
+            id="batch_size_beyond_planner",
+        ),
+        pytest.param(
+            lambda: FixtureSpec(3, "tiny", "absent", "none", 4),
+            r"rows \(3\) must be >= fragments \(4\)",
+            id="empty_fragment",
+        ),
+        pytest.param(
+            lambda: FixtureSpec(9, "skewed", "absent", "none", 1),
+            "'skewed' needs at least 2 fragments",
+            id="skewed",
+        ),
+        pytest.param(
+            lambda: FixtureSpec(5, "skewed", "absent", "none", 5),
+            "too small for a skewed layout",
+            id="skewed_small_fragments",
+        ),
+        pytest.param(
+            lambda: FixtureSpec(9, "large", "partial", "none", 1),
+            "'partial' needs at least 2 fragments",
+            id="partial",
+        ),
+        pytest.param(
+            lambda: FixtureSpec(FRAGMENT_ROWS_MAX + 1, "large", "absent", "none", 1),
+            f"holds {FRAGMENT_ROWS_MAX + 1} rows, more than Lance's fragment capacity",
+            id="fragment_beyond_capacity",
+        ),
+        pytest.param(
+            lambda: FixtureSpec(
+                FRAGMENTS_MAX + 1, "tiny", "absent", "none", FRAGMENTS_MAX + 1
+            ),
+            f"fragments must be <= {FRAGMENTS_MAX}",
+            id="fragments_beyond_ids",
+        ),
+        pytest.param(
+            lambda: FixtureSpec(ROWS_MAX + 1, "large", "absent", "none", 2**31 + 1),
+            f"rows must be <= {ROWS_MAX}",
+            id="rows_beyond_int64_ids",
+        ),
+        pytest.param(
+            lambda: FixtureSpec(2 * FRAGMENT_ROWS_MAX + 2, "skewed", "absent", "none"),
+            f"holds {FRAGMENT_ROWS_MAX + 1} rows, more than Lance's fragment capacity",
+            id="skewed_fragment_beyond_capacity",
+        ),
+    ],
+)
+def test_invalid_configuration_fails_clearly(make_config, message):
+    with pytest.raises(ValueError, match=message):
+        make_config()
+
+
+def test_largest_counts_are_accepted_by_their_consumers(skewed_partial, tmp_path):
+    pool = PoolConfig(transport_capacity=TRANSPORT_CAPACITY_MAX)
+    multiprocessing.get_context("spawn").BoundedSemaphore(pool.transport_capacity)
+    query = QuerySpec("broad", "variable_width", batch_size=BATCH_SIZE_MAX)
+    dataset = lance.dataset(skewed_partial.uri, version=skewed_partial.version)
+    scanner = dataset.scanner(
+        columns=query.columns, filter=query.filter, batch_size=query.batch_size
+    )
+    assert scanner.to_table().num_rows == dataset.count_rows(query.filter)
+
+    # A fresh worker picks up the CPU limit before the compute pool is fixed
+    # and the I/O limit when Lance constructs its object stores.
+    pool = PoolConfig(
+        lance_cpu_threads=CPU_THREADS_MAX, lance_io_threads=IO_THREADS_MAX
+    )
+    work = (
+        "import sys, lance, pyarrow as pa\n"
+        "written = lance.write_dataset(pa.table({'key': [1, 2, 3]}), sys.argv[1])\n"
+        "written.create_scalar_index('key', 'BTREE')\n"
+        "fixture = lance.dataset(sys.argv[2], version=int(sys.argv[3]))\n"
+        "print(written.count_rows('key >= 2'), "
+        "fixture.to_table(columns=['key']).num_rows)\n"
+    )
+    environment = dict(
+        os.environ,
+        LANCE_USE_LITE_SCHEDULER="false",
+        LANCE_CPU_THREADS=str(pool.lance_cpu_threads),
+        LANCE_IO_THREADS=str(pool.lance_io_threads),
+    )
+    arguments = [str(tmp_path / "written.lance"), skewed_partial.uri]
+    finished = subprocess.run(
+        [sys.executable, "-c", work, *arguments, str(skewed_partial.version)],
+        env=environment,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=True,
+    )
+    assert finished.stdout.split() == ["2", str(skewed_partial.live_rows)]
+
+
+def test_size_limits_are_accepted_at_their_boundary():
+    # None is generated: fixtures this large are beyond a unit test.
+    fragments = -(-ROWS_MAX // FRAGMENT_ROWS_MAX)
+    spec = FixtureSpec(ROWS_MAX, "large", "absent", "none", fragments)
+    assert spec.largest_fragment_rows <= FRAGMENT_ROWS_MAX
+    spec = FixtureSpec(FRAGMENT_ROWS_MAX, "large", "absent", "none", fragments=1)
+    assert spec.largest_fragment_rows == FRAGMENT_ROWS_MAX
+    spec = FixtureSpec(FRAGMENTS_MAX, "tiny", "absent", "none", FRAGMENTS_MAX)
+    assert (spec.fragment_count, spec.largest_fragment_rows) == (FRAGMENTS_MAX, 1)
+
+
+def test_cold_cache_state_needs_page_cache_drop(monkeypatch):
+    monkeypatch.delattr(os, "posix_fadvise", raising=False)
+    with pytest.raises(ValueError, match="cache_state 'cold' .*posix_fadvise"):
+        RunConfig(cache_state="cold")

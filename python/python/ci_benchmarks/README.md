@@ -10,6 +10,7 @@ ci_benchmarks/
 │   ├── test_scan.py
 │   ├── test_search.py
 │   └── test_random_access.py
+├── distributed_scan/    # Multi-process distributed scan benchmark (see its README)
 ├── datagen/             # Dataset generation scripts
 │   ├── gen_all.py       # Generate all datasets
 │   ├── basic.py         # 10M row dataset
