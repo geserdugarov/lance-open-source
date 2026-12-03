@@ -1,22 +1,30 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The Lance Authors
 
-"""Fixtures and case configuration of the distributed scan benchmark."""
+"""Fixtures, case configuration and harness of the distributed scan benchmark."""
 
+import gc
+import json
 import multiprocessing
 import os
+import pickle
 import shutil
 import subprocess
 import sys
+import time
+import weakref
 from functools import partial
 from pathlib import Path, PurePosixPath, PureWindowsPath
+from types import SimpleNamespace
 
+import ci_benchmarks.distributed_scan.harness as harness
 import lance
 import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 import pytest
-from ci_benchmarks.distributed_scan import fixtures
+from ci_benchmarks.distributed_scan import fixtures, resources
+from ci_benchmarks.distributed_scan.__main__ import main
 from ci_benchmarks.distributed_scan.config import (
     BATCH_SIZE_MAX,
     CPU_THREADS_MAX,
@@ -30,16 +38,36 @@ from ci_benchmarks.distributed_scan.config import (
     QuerySpec,
     RunConfig,
 )
+from ci_benchmarks.distributed_scan.environment import lance_settings
 from ci_benchmarks.distributed_scan.fixtures import (
     fixture_name,
     fragment_sizes,
     generate_rows,
     get_fixture,
 )
+from ci_benchmarks.distributed_scan.harness import (
+    Coordinator,
+    DistributedScanError,
+    WorkerExitedError,
+    WorkerPool,
+    assert_same_multiset,
+    native_scan,
+    percentile,
+    run_case,
+)
 
 # Five fragments: one large and four small, the first three indexed, with
 # scattered deletions, NULL keys and payloads, and repeated keys.
 SKEWED_PARTIAL = FixtureSpec(4000, "skewed", "partial", "sparse", fragments=5)
+
+requires_process_measurement = pytest.mark.skipif(
+    not resources.AVAILABLE,
+    reason="the harness measures its processes with the POSIX resource module",
+)
+requires_page_cache_drop = pytest.mark.skipif(
+    not hasattr(os, "posix_fadvise"),
+    reason="the cold cache state drops the page cache with os.posix_fadvise",
+)
 
 
 @pytest.fixture(scope="module")
@@ -50,6 +78,25 @@ def data_dir(tmp_path_factory):
 @pytest.fixture(scope="module")
 def skewed_partial(data_dir):
     return get_fixture(data_dir, SKEWED_PARTIAL)
+
+
+@pytest.fixture(scope="module")
+def pool():
+    config = PoolConfig(
+        workers=2,
+        local_concurrency=2,
+        lance_cpu_threads=2,
+        lance_io_threads=2,
+        transport_capacity=4,
+    )
+    with WorkerPool(config) as pool:
+        yield pool
+
+
+def _run_one(pool, fixture, query):
+    run = RunConfig(queries=1, warmup_queries=0)
+    (result,) = Coordinator(pool, fixture, query).run(run, 1, "test", retain=True)
+    return result
 
 
 @pytest.mark.parametrize(
@@ -710,7 +757,300 @@ def test_size_limits_are_accepted_at_their_boundary():
     assert (spec.fragment_count, spec.largest_fragment_rows) == (FRAGMENTS_MAX, 1)
 
 
-def test_cold_cache_state_needs_page_cache_drop(monkeypatch):
+def test_missing_platform_facilities_fail_clearly(monkeypatch):
+    monkeypatch.setattr(resources, "AVAILABLE", False)
+    with pytest.raises(NotImplementedError, match="POSIX resource module"):
+        WorkerPool(PoolConfig())
     monkeypatch.delattr(os, "posix_fadvise", raising=False)
     with pytest.raises(ValueError, match="cache_state 'cold' .*posix_fadvise"):
         RunConfig(cache_state="cold")
+
+
+@requires_process_measurement
+@pytest.mark.parametrize("projection", ["narrow", "variable_width"])
+@pytest.mark.parametrize("scan", ["full", "selective", "broad", "empty"])
+def test_scan_in_two_processes_matches_native(pool, skewed_partial, scan, projection):
+    query = QuerySpec(scan, projection)
+    result = _run_one(pool, skewed_partial, query)
+
+    expected = native_scan(skewed_partial, query)
+    assert_same_multiset(result.table, expected)
+    assert result.observation["tasks"] == len(skewed_partial.fragment_ids)
+    assert {task["worker_index"] for task in result.tasks} == {0, 1}
+    assert result.observation["rows"] == expected.num_rows
+
+
+@requires_process_measurement
+def test_run_case_records_observations(pool, data_dir):
+    fixture = get_fixture(data_dir, FixtureSpec(2000, "large", "complete", "none"))
+    query = QuerySpec("selective", "narrow")
+    run = RunConfig(concurrent_queries=2, queries=2, warmup_queries=1, verify=True)
+    case = run_case(pool, fixture, query, run)
+    json.dumps(case)
+
+    assert case["verification"]["matched"]
+    assert case["fixture"]["spec"]["fragments"] == len(fixture.fragment_ids)
+    assert case["query"]["filter"] == query.filter
+    (verified,) = [q for q in case["queries"] if q["phase"] == "verify"]
+    verify_tasks = [t for t in case["tasks"] if t["query_id"] == verified["query_id"]]
+    assert len(verify_tasks) == verified["tasks"] == len(fixture.fragment_ids)
+    measured = [q for q in case["queries"] if q["phase"] == "measured"]
+    assert len(measured) == 2
+    for observation in measured:
+        assert observation["latency_s"] >= observation["first_batch_s"] > 0
+        assert observation["payload_bytes"] > 0
+    measured_ids = {q["query_id"] for q in measured}
+    tasks = [task for task in case["tasks"] if task["query_id"] in measured_ids]
+    assert len(tasks) == 2 * len(fixture.fragment_ids)
+    for task in tasks:
+        assert task["status"] == "completed"
+        assert task["open_s"] > 0 and task["reader_open_s"] > 0
+        # Two tasks share each worker's warm session at the same time.
+        assert task["io_scope"] == "shared" and task["scan_io"] is None
+        stats = task["scan_stats"]
+        # Warm sessions already hold the index: every task searches it again
+        # without loading it.
+        assert stats["scalar_index_evaluations"] == 1
+        assert stats["indices_loaded"] == 0
+    summary = case["summary"]
+    assert summary["latency_s"]["count"] == 2
+    assert summary["scalar_index_evaluations"]["p50"] == len(fixture.fragment_ids)
+    # Shared-session I/O has no query scope, which is reported explicitly.
+    assert summary["store_scan_read_iops"]["count"] == 0
+    assert summary["store_scan_read_iops"]["unavailable_queries"] == 2
+    store_io = summary["store_io"]
+    assert (store_io["scope"], store_io["measured_queries"]) == ("case", 2)
+    assert store_io["workers"]["read_iops"] > 0
+    process_resources = case["resources"]
+    assert process_resources["coordinator"]["peak_rss_bytes"] > 0
+    assert store_io["workers"]["read_iops"] == sum(
+        worker["store_io"]["read_iops"] for worker in process_resources["workers"]
+    )
+
+
+@requires_process_measurement
+@requires_page_cache_drop
+@pytest.mark.parametrize(("coverage", "searches"), [("complete", 1), ("absent", 0)])
+def test_cold_scan_attributes_its_work_to_tasks(pool, data_dir, coverage, searches):
+    fixture = get_fixture(data_dir, FixtureSpec(2000, "large", coverage, "sparse"))
+    query = QuerySpec("selective", "variable_width")
+    run = RunConfig(cache_state="cold", queries=1, warmup_queries=0, verify=True)
+    case = run_case(pool, fixture, query, run)
+    assert case["verification"]["matched"]
+
+    (measured,) = [q for q in case["queries"] if q["phase"] == "measured"]
+    tasks = [task for task in case["tasks"] if task["query_id"] == measured["query_id"]]
+    for task in tasks:
+        # A cold task owns its session, so its object-store I/O is its own, and
+        # it loads the index that it searches.
+        assert task["io_scope"] == "task"
+        assert task["open_io"]["read_iops"] > 0
+        assert task["scan_stats"]["scalar_index_evaluations"] == searches
+        assert task["scan_stats"]["indices_loaded"] == searches
+    task_iops = sum(
+        t["open_io"]["read_iops"] + t["scan_io"]["read_iops"] for t in tasks
+    )
+    store_io = case["summary"]["store_io"]
+    assert store_io["workers"]["read_iops"] == task_iops
+    assert store_io["coordinator"] == measured["open_io"]
+    assert store_io["coordinator"]["read_iops"] > 0
+    assert case["summary"]["store_scan_read_iops"]["unavailable_queries"] == 0
+
+
+@requires_process_measurement
+@requires_page_cache_drop
+def test_cold_queries_start_in_waves_from_a_dropped_cache(pool, skewed_partial):
+    run = RunConfig(cache_state="cold", concurrent_queries=2)
+    coordinator = Coordinator(pool, skewed_partial, QuerySpec("full", "narrow"))
+    first, second, third = sorted(
+        (result.observation for result in coordinator.run(run, 3, "test")),
+        key=lambda observation: observation["submitted_at"],
+    )
+    # One drop for each wave, recorded on its first query.
+    drops = [o["cache_drop_s"] is not None for o in (first, second, third)]
+    assert drops == [True, False, True]
+    # The second wave's drop starts after the first wave's last query ended,
+    # so it is on no query's clock.
+    wave_ended = max(o["submitted_at"] + o["latency_s"] for o in (first, second))
+    assert third["submitted_at"] - third["cache_drop_s"] >= wave_ended
+
+
+@requires_process_measurement
+def test_verification_results_are_released_before_measurement(
+    pool, data_dir, monkeypatch
+):
+    fixture = get_fixture(data_dir, FixtureSpec(2000, "large", "absent", "none"))
+    tables = []
+    live_at_measurement = []
+    native_scan = harness.native_scan
+    coordinator_run = harness.Coordinator.run
+
+    def tracked_native_scan(*args):
+        table = native_scan(*args)
+        tables.append(weakref.ref(table))
+        return table
+
+    def tracked_run(self, run, count, phase, **options):
+        if phase == "measured":
+            gc.collect()
+            live_at_measurement.extend(ref for ref in tables if ref() is not None)
+        results = coordinator_run(self, run, count, phase, **options)
+        if phase == "verify":
+            tables.extend(weakref.ref(result.table) for result in results)
+        return results
+
+    monkeypatch.setattr(harness, "native_scan", tracked_native_scan)
+    monkeypatch.setattr(harness.Coordinator, "run", tracked_run)
+    run = RunConfig(queries=1, warmup_queries=0, verify=True)
+    run_case(pool, fixture, QuerySpec("full", "variable_width"), run)
+    assert len(tables) == 2
+    assert live_at_measurement == []
+
+
+@requires_process_measurement
+def test_early_close_ends_every_task(pool, skewed_partial):
+    query = QuerySpec("full", "variable_width", batch_size=64)
+    run = RunConfig(queries=2, warmup_queries=0, close_after_batches=1)
+    # run_case also fails if a worker still reports an active task afterwards.
+    case = run_case(pool, skewed_partial, query, run)
+    for observation in case["queries"]:
+        assert observation["closed_early"]
+        assert observation["batches"] == 1
+        assert observation["early_close_s"] >= 0
+        assert observation["tasks_cancelled"] > 0
+        assert (
+            observation["tasks_cancelled"] + observation["tasks_completed"]
+            == observation["tasks"]
+        )
+    assert case["summary"]["early_close_s"]["count"] == 2
+
+    # The pool stays usable after an early close.
+    query = QuerySpec("broad", "narrow")
+    result = _run_one(pool, skewed_partial, query)
+    assert_same_multiset(result.table, native_scan(skewed_partial, query))
+
+
+@requires_process_measurement
+def test_idle_timeout_starts_when_work_is_dispatched(pool, data_dir, monkeypatch):
+    fixture = get_fixture(data_dir, FixtureSpec(1000, "large", "absent", "none", 1))
+    plan = harness.plan_fragment_tasks
+
+    def slow_plan(dataset):
+        time.sleep(0.5)
+        return plan(dataset)
+
+    monkeypatch.setattr(harness, "plan_fragment_tasks", slow_plan)
+    run = RunConfig(queries=1, warmup_queries=0, idle_timeout_s=0.3)
+    (result,) = Coordinator(pool, fixture, QuerySpec("full", "narrow")).run(
+        run, 1, "test"
+    )
+    assert result.observation["rows"] == 1000
+
+
+@requires_process_measurement
+def test_failed_task_and_exited_worker_fail_clearly(data_dir, monkeypatch):
+    fixture = get_fixture(data_dir, FixtureSpec(1000, "large", "absent", "none", 1))
+    run = RunConfig(queries=1, warmup_queries=0)
+    with WorkerPool(PoolConfig(workers=1)) as failing_pool:
+        coordinator = Coordinator(failing_pool, fixture, QuerySpec("full", "narrow"))
+        with monkeypatch.context() as patched:
+            patched.setattr(harness, "plan_fragment_tasks", lambda dataset: [[7]])
+            failed = r"\(fragments \[7\]\) failed on worker 0 .*references fragment 7"
+            with pytest.raises(DistributedScanError, match=failed):
+                coordinator.run(run, 1, "test")
+        failing_pool.processes[0].kill()
+        with pytest.raises(WorkerExitedError, match="exited with code -9"):
+            coordinator.run(run, 1, "test")
+
+
+@requires_process_measurement
+def test_receive_deadline_covers_a_frame_still_arriving(monkeypatch):
+    pool = harness.WorkerPool(PoolConfig(workers=1, transport_capacity=1))
+    reader, writer = pool._context.Pipe(duplex=False)
+    pool.readers.append(reader)
+    pool.credits.acquire()
+    payload = pickle.dumps(("ready", 0, {}))
+    chunks = iter([harness.FRAME_HEADER.pack(len(payload)), payload])
+    clock = [0.0]
+
+    def each_wait_delivers_a_chunk_two_seconds_later(readers, timeout):
+        os.write(writer.fileno(), next(chunks))
+        clock[0] += 2.0
+        return readers
+
+    monkeypatch.setattr(harness, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    monkeypatch.setattr(
+        harness.multiprocessing.connection,
+        "wait",
+        each_wait_delivers_a_chunk_two_seconds_later,
+    )
+    try:
+        with pytest.raises(TimeoutError, match="No complete worker message"):
+            pool.receive(1.0, "receiving one frame")
+    finally:
+        writer.close()
+        pool.close(timeout_s=0.0)
+
+
+@requires_process_measurement
+def test_only_lance_read_settings_are_recorded(pool, monkeypatch):
+    # Recorded settings end up in published results; credentials must not.
+    monkeypatch.setenv("LANCE_RELEASE_TOKEN", "not-a-real-token")
+    monkeypatch.setenv("LANCE_IO_CORE_RESERVATION", "1")
+    monkeypatch.setenv("LANCE_FILE_SINGLE_GET_RANGE", "0")
+    monkeypatch.setenv("LANCE_PARALLEL_TAIL_READ", "0")
+    settings = lance_settings()
+    assert settings["LANCE_IO_CORE_RESERVATION"] == "1"
+    assert settings["LANCE_FILE_SINGLE_GET_RANGE"] == "0"
+    assert settings["LANCE_PARALLEL_TAIL_READ"] == "0"
+    assert "LANCE_RELEASE_TOKEN" not in settings
+    worker_settings = pool.worker_info[0]["env"]
+    assert worker_settings["LANCE_CPU_THREADS"] == "2"
+    assert worker_settings["LANCE_IO_THREADS"] == "2"
+
+
+def test_cli_rejects_invalid_matrix_before_running(tmp_path, capsys):
+    with pytest.raises(SystemExit) as raised:
+        main(["--data-dir", str(tmp_path), "--workers", "2,0"])
+    assert raised.value.code == 2
+    assert "workers must be >= 1" in capsys.readouterr().err
+    assert list(tmp_path.iterdir()) == []
+
+
+@requires_process_measurement
+def test_cli_writes_a_verified_case(tmp_path):
+    output = tmp_path / "results.json"
+    arguments = ["--data-dir", str(tmp_path / "data"), "--output", str(output)]
+    arguments += ["--rows", "2000", "--layout", "large", "--index-coverage", "partial"]
+    arguments += ["--scan", "selective", "--queries", "2", "--verify"]
+    assert main(arguments + ["--no-artifact-hash"]) == 0
+
+    # The results replace the previous file in one step, leaving nothing behind.
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["data", "results.json"]
+    record = json.loads(output.read_text())
+    assert record["build"]["lance_version"] == lance.__version__
+    (case,) = record["cases"]
+    assert case["case_id"] == (
+        "fragment/large2/index-partial/deletions-none/selective/narrow/"
+        "workers2x1/cpudefault-iodefault/queries1/warm"
+    )
+    assert case["verification"]["matched"]
+    assert case["summary"]["latency_s"]["count"] == 2
+    # One of the two fragments is indexed, and only its task searches the index.
+    assert case["summary"]["scalar_index_evaluations"]["p50"] == 1
+
+
+def test_multiset_comparison_and_percentile():
+    expected = pa.table({"key": pa.array([1, 1, None], pa.int64())})
+    reordered = pa.table({"key": pa.array([None, 1, 1], pa.int64())})
+    assert_same_multiset(reordered, expected)
+    with pytest.raises(AssertionError, match="as a multiset"):
+        assert_same_multiset(pa.table({"key": pa.array([1, None, None])}), expected)
+    with pytest.raises(AssertionError, match="Row count"):
+        assert_same_multiset(pa.table({"key": pa.array([1, None])}), expected)
+    with pytest.raises(AssertionError, match="schema"):
+        assert_same_multiset(expected.replace_schema_metadata({"a": "b"}), expected)
+
+    assert percentile([4.0, 1.0, 3.0, 2.0], 0.5) == 2.0
+    assert percentile([4.0, 1.0, 3.0, 2.0], 0.95) == 4.0
+    assert percentile([], 0.5) is None
