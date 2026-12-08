@@ -1054,3 +1054,71 @@ def test_multiset_comparison_and_percentile():
     assert percentile([4.0, 1.0, 3.0, 2.0], 0.5) == 2.0
     assert percentile([4.0, 1.0, 3.0, 2.0], 0.95) == 4.0
     assert percentile([], 0.5) is None
+
+
+@pytest.mark.parametrize(
+    "arm",
+    (
+        "baseline",
+        "worker-fragment",
+        "worker-sized",
+        "prepared-fragment",
+        "prepared-sized",
+    ),
+)
+def test_ray_task_execution(tmp_path, arm):
+    # Deletions create holes in each fragment. Stable row IDs on the second
+    # fragment differ from the physical addresses used to form sized scopes.
+    from ci_benchmarks.distributed_scan.planning import plan_tasks
+    from ci_benchmarks.distributed_scan.ray_worker import ScanActor
+
+    data = pa.table({"value": [1, None, 2, 1, None, 2, 1, 2, None, 3, 1, 3]})
+    ds = lance.write_dataset(
+        data, tmp_path / "ds", max_rows_per_file=4, enable_stable_row_ids=True
+    )
+    ds.create_scalar_index("value", "BTREE")
+    ds.delete("value = 2")
+    captured = ds.version
+    tasks, stats = plan_tasks(ds, arm, ["value"], "value = 1", 2, 3)
+    # A worker must reopen the snapshot embedded in the task.
+    ds.delete("value = 1")
+    actor = ScanActor()
+    actor.reset()
+    batches = []
+    worker_searches = 0
+    for task in tasks:
+        while True:
+            batch, end = actor.pull(0, task)
+            if end is not None:
+                worker_searches += end["index_searches"]
+                break
+            batches.append(batch)
+            task = None
+    expected = lance.dataset(ds.uri, version=captured).to_table(
+        columns=["value"], filter="value = 1"
+    )
+    assert_same_multiset(pa.Table.from_batches(batches), expected)
+    assert len(tasks) == (6 if arm.endswith("-sized") else 3)
+    if arm.startswith("prepared"):
+        assert stats["driver_index_searches"] == 1
+        assert worker_searches == 0
+        assert stats["selection_bytes"] > 0
+    else:
+        assert stats["driver_index_searches"] == 0
+        assert worker_searches > 0
+    assert actor.readers == {}
+
+
+def test_ray_scopes_group_and_slice(tmp_path):
+    from ci_benchmarks.distributed_scan.planning import Scope, task_scopes
+
+    spec = FixtureSpec(16, "skewed", "absent", "none", fragments=5)
+    fixture = get_fixture(tmp_path, spec)
+    ds = lance.dataset(fixture.uri, version=fixture.version)
+    assert task_scopes(ds, list(ds.fragment_ids()), 4) == [
+        Scope((0,), (0, 4)),
+        Scope((0,), (4, 8)),
+        Scope((1, 2)),
+        Scope((3, 4)),
+    ]
+    assert task_scopes(ds, [], 4) == []
