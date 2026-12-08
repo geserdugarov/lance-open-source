@@ -59,7 +59,7 @@ Exact command lines:
 ## 6. Procedure
 
 1. Verify every case once (`--verify`) on the final build; record failures.
-2. Run the baseline arm for the whole matrix and publish raw results.
+2. Run the baseline arm for the whole matrix and publish a Markdown summary.
 3. Agree the thresholds in section 7 using the baseline.
 4. Run candidate arms with the identical matrix, build and hardware.
 5. Repeat each run ____ times; report the spread between repetitions.
@@ -84,7 +84,7 @@ Status: proposed / agreed on ____ by ____.
 
 ## 8. Results
 
-- Raw result files and their location:
+- Commands to regenerate the observations and reports:
 - Summary table per case (baseline and candidates):
 - Cases that failed verification or timed out:
 - Deviations from this protocol:

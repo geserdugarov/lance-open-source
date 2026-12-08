@@ -40,6 +40,12 @@ python/.cargo/config
 
 # Tracing files
 trace-*.json
+*.json.gz
+
+# Publish distributed scan results and reproduction steps in Markdown only.
+/python/python/ci_benchmarks/distributed_scan/results/**
+!/python/python/ci_benchmarks/distributed_scan/results/**/
+!/python/python/ci_benchmarks/distributed_scan/results/**/*.md
 
 **/*~
 **/__pycache__
