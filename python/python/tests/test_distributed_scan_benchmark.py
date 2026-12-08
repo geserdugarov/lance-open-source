@@ -3,7 +3,9 @@
 
 """Fixtures, case configuration and harness of the distributed scan benchmark."""
 
+import csv
 import gc
+import gzip
 import json
 import multiprocessing
 import os
@@ -56,6 +58,10 @@ from ci_benchmarks.distributed_scan.harness import (
     run_case,
 )
 from ci_benchmarks.distributed_scan.planning import ARMS, native_benchmark, plan_tasks
+from ci_benchmarks.distributed_scan.ray_benchmark import main as ray_campaign
+from ci_benchmarks.distributed_scan.ray_benchmark import pruned_range
+from ci_benchmarks.distributed_scan.report import PAIRED_METRICS, paired_rows
+from ci_benchmarks.distributed_scan.report import main as report
 
 # Five fragments: one large and four small, the first three indexed, with
 # scattered deletions, NULL keys and payloads, and repeated keys.
@@ -98,6 +104,13 @@ ARM_PARAMS = [
     )
     for arm in ARMS
 ]
+# The arms whose skip conditions are all false on this build.
+AVAILABLE_ARMS = [
+    param.values[0]
+    for param in ARM_PARAMS
+    if not any(mark.args[0] for mark in param.marks)
+]
+
 requires_process_measurement = pytest.mark.skipif(
     not resources.AVAILABLE,
     reason="the harness measures its processes with the POSIX resource module",
@@ -1143,6 +1156,49 @@ def test_multiset_comparison_and_percentile():
     assert percentile([], 0.5) is None
 
 
+@pytest.mark.parametrize("arm", ARM_PARAMS)
+def test_task_execution_pins_snapshot_and_row_domain(tmp_path, arm):
+    # Deletions create holes in each fragment. Stable row IDs on the second
+    # fragment differ from the physical addresses of the sized tasks' slices.
+    from ci_benchmarks.distributed_scan.ray_worker import ScanActor
+
+    data = pa.table({"value": [1, None, 2, 1, None, 2, 1, 2, None, 3, 1, 3]})
+    ds = lance.write_dataset(
+        data, tmp_path / "ds", max_rows_per_file=4, enable_stable_row_ids=True
+    )
+    ds.create_scalar_index("value", "BTREE")
+    ds.delete("value = 2")
+    captured = ds.version
+    tasks, stats = plan_tasks(ds, arm, ["value"], "value = 1", 2, 3)
+    # A worker must reopen the snapshot embedded in the task.
+    ds.delete("value = 1")
+    actor = ScanActor()
+    actor.reset()
+    batches = []
+    worker_searches = []
+    for task in tasks:
+        while True:
+            batch, end = actor.pull(0, task)
+            if end is not None:
+                worker_searches.append(end["index_searches"])
+                break
+            batches.append(batch)
+            task = None
+    expected = lance.dataset(ds.uri, version=captured).to_table(
+        columns=["value"], filter="value = 1"
+    )
+    assert_same_multiset(pa.Table.from_batches(batches), expected)
+    assert len(tasks) == (6 if arm.endswith("-sized") else 3)
+    if arm.startswith("prepared"):
+        assert stats["driver_index_searches"] == 1
+        assert sum(worker_searches) == 0
+        assert stats["selection_bytes"] > 0
+    else:
+        assert stats["driver_index_searches"] == 0
+        assert sum(worker_searches) > 0
+    assert actor.readers == {}
+
+
 @requires_plan_splits
 def test_sized_tasks_carry_the_planned_splits(tmp_path):
     spec = FixtureSpec(16, "skewed", "absent", "none", fragments=5, id_zonemap=True)
@@ -1159,6 +1215,27 @@ def test_sized_tasks_carry_the_planned_splits(tmp_path):
     # The ZoneMap rules out every fragment.
     tasks, stats = plan_tasks(ds, "worker-sized", ["id"], "id < 0", 8, 5)
     assert tasks == [] and stats["candidate_fragments"] == 0
+
+
+@pytest.mark.parametrize(
+    ("layout", "coverage", "expected"),
+    [
+        ("tiny", "partial", [31, 32]),
+        ("skewed", "absent", [7, 8]),
+        ("large", "complete", [1]),
+        ("large", "partial", [1]),
+    ],
+)
+def test_matrix_prunes_each_layout_on_a_reusable_snapshot(
+    tmp_path, layout, coverage, expected
+):
+    spec = FixtureSpec(1024, layout, coverage, "sparse", id_zonemap=True)
+    fixture = get_fixture(tmp_path, spec)
+    ds = lance.dataset(fixture.uri, version=fixture.version)
+    predicate, candidates = pruned_range(fixture)
+    assert candidates == list(ds.fragment_ids(filter=predicate)) == expected
+    assert ds.count_rows(filter=predicate) > 0
+    assert get_fixture(tmp_path, spec) == fixture
 
 
 def test_baseline_runs_without_candidate_adapter(tmp_path, monkeypatch):
@@ -1182,3 +1259,183 @@ def test_arm_names_the_missing_lance_api(tmp_path, monkeypatch, arm, owner, name
     monkeypatch.delattr(owner, name, raising=False)
     with pytest.raises(RuntimeError, match=f"{owner.__name__}.{name}"):
         plan_tasks(ds, arm, ["id"], "id = 1", 2, 1)
+
+
+@requires_native_bench
+@pytest.mark.parametrize(
+    ("coverage", "residuals"), [("complete", 0), ("partial", 1), ("absent", 2)]
+)
+def test_preparation_preserves_uncovered_filters(tmp_path, coverage, residuals):
+    from ci_benchmarks.distributed_scan.ray_worker import ScanActor
+
+    fixture = get_fixture(tmp_path, FixtureSpec(4096, "large", coverage, "none"))
+    predicate = "key = 17"
+    expected = lance.dataset(fixture.uri, version=fixture.version).to_table(
+        columns=["id"], filter=predicate
+    )
+    dataset = lance.dataset(
+        fixture.uri, version=fixture.version, session=lance.Session()
+    )
+    data = Path(fixture.uri) / "data"
+    hidden = data.with_name("withheld-data")
+    data.rename(hidden)
+    try:
+        tasks, stats = plan_tasks(
+            dataset, "prepared-sized", ["id"], predicate, 256, 1024
+        )
+    finally:
+        hidden.rename(data)
+    assert len(tasks) == 4
+    assert stats["residual_fragments"] == residuals
+    assert stats["driver_index_searches"] == int(coverage != "absent")
+    actor = ScanActor()
+    actor.reset()
+    batches = []
+    for task in tasks:
+        while True:
+            batch, end = actor.pull(0, task)
+            if end is not None:
+                assert end["index_searches"] == 0
+                break
+            batches.append(batch)
+            task = None
+    assert_same_multiset(
+        pa.Table.from_batches(batches, schema=expected.schema), expected
+    )
+
+
+@pytest.mark.parametrize(
+    "arm",
+    [
+        pytest.param("worker-sized", marks=requires_plan_splits),
+        pytest.param("task-sized", marks=requires_scan_tasks),
+    ],
+)
+def test_worker_reads_only_assigned_physical_range(tmp_path, arm):
+    from ci_benchmarks.distributed_scan.ray_worker import ScanActor
+
+    ds = lance.write_dataset(
+        pa.table({"id": range(40)}), tmp_path / "ranges", max_rows_per_file=20
+    )
+    tasks, _ = plan_tasks(ds, arm, ["id"], "id >= 0", 3, 7)
+    actor = ScanActor()
+    actor.reset()
+    scanned = []
+    ids = []
+    for task in tasks:
+        while True:
+            batch, end = actor.pull(0, task)
+            if end is not None:
+                scanned.append(end["rows_scanned"])
+                break
+            assert batch.num_rows <= 3
+            ids.extend(batch.column("id").to_pylist())
+            task = None
+    assert scanned == [7, 7, 6, 7, 7, 6]
+    assert ids == list(range(40))
+
+
+def test_ray_campaign_and_paired_report(tmp_path, monkeypatch, capsys):
+    pytest.importorskip(
+        "ray",
+        reason="optional Ray transport (https://github.com/lance-format/lance/issues/11499)",
+    )
+    for name in (
+        "LANCE_CPU_THREADS",
+        "LANCE_IO_THREADS",
+        "OPENBLAS_NUM_THREADS",
+        "OMP_NUM_THREADS",
+    ):
+        monkeypatch.setenv(name, "1")
+    output = tmp_path / "smoke.json.gz"
+    ray_campaign(
+        [
+            "--campaign",
+            "smoke",
+            "--data-dir",
+            str(tmp_path / "data"),
+            "--output",
+            str(output),
+            "--concurrency",
+            "2",
+            "--cache-states",
+            "fresh",
+            "--queries",
+            "2",
+            "--repetitions",
+            "2",
+            "--arms",
+            *AVAILABLE_ARMS,
+        ]
+    )
+    paths = sorted(tmp_path.glob("smoke.r*.json.gz"))
+    assert len(paths) == 2
+    drivers = set()
+    for path in paths:
+        with gzip.open(path, "rt") as source:
+            record = json.load(source)
+        drivers.add(record["driver_pid"])
+        assert (
+            len({a["pid"] for a in record["actor_processes"]} | {record["driver_pid"]})
+            == 3
+        )
+        assert record["complete"]
+        build = record["build"]
+        for actor in record["actor_processes"]:
+            assert actor["imports"] == {
+                "harness": build["harness"]["path"],
+                "lance_package": build["lance_package"],
+                "native_extension": build["native_artifacts"][0]["path"],
+            }
+        cases = {c["arm"]: c for c in record["cases"] if c["scan"] == "pruned-broad"}
+        for arm in AVAILABLE_ARMS[1:]:
+            (wave,) = cases[arm]["waves"]
+            assert len(wave["queries"]) == 2
+            for query in wave["queries"]:
+                assert query["rows"] == cases[arm]["verified_rows"] > 0
+                if arm == "task-sized":
+                    # The sized task payload does not expose candidate IDs.
+                    assert query["candidate_fragments"] is None
+                else:
+                    assert query["candidate_fragments"] == 2
+                assert query["worker_index_searches"] >= 0
+                if arm.startswith("prepared-"):
+                    assert query["residual_fragments"] >= 1
+                    assert query["worker_index_searches"] == 0
+    assert len(drivers) == 2
+    capsys.readouterr()
+    report([str(paths[0])])
+    rows = list(csv.DictReader(capsys.readouterr().out.splitlines()))
+    assert {r["cache_state"] for r in rows} == {"fresh"}
+    assert "driver_peak_growth_mib" in rows[0]
+    report(["--paired", *map(str, paths)])
+    rows = list(csv.DictReader(capsys.readouterr().out.splitlines()))
+    control = next(r for r in rows if r["arm"] == "baseline-repeat")
+    assert int(control["repetitions"]) == 2
+    assert 0 < float(control["p95_ms_ratio_min"]) <= float(control["p95_ms_ratio_max"])
+
+
+def test_paired_report_uses_each_repetitions_baseline():
+    rows = []
+    for repetition, baseline in enumerate((1, 4), start=1):
+        for arm, duration in (("baseline", baseline), ("baseline-repeat", 2)):
+            rows.append(
+                dict(
+                    repetition=repetition,
+                    layout="large",
+                    key_index="partial",
+                    scan="selective",
+                    concurrent=1,
+                    cache_state="fresh",
+                    arm=arm,
+                    **dict.fromkeys(PAIRED_METRICS, duration),
+                )
+            )
+    (control,) = paired_rows(rows)
+    assert [control[f"p95_ms_ratio_{s}"] for s in ("min", "median", "max")] == [
+        0.5,
+        1.25,
+        2.0,
+    ]
+    with pytest.raises(ValueError, match="missing paired baseline control"):
+        list(paired_rows(rows[:-1]))
