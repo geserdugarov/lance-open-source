@@ -97,9 +97,13 @@ dev = [
 benchmarks = [
     "pytest-benchmark==5.1.0",
 ]
+distributed-scan = ["ray==2.61.0"]
 
 [tool.uv]
 default-groups = ["dev", "tests"]
+
+[tool.uv.dependency-groups]
+distributed-scan = { requires-python = ">=3.11,<3.15" }
 
 [tool.ruff]
 lint.select = ["F", "E", "W", "I", "G", "TCH", "PERF", "B019"]
