@@ -1,9 +1,9 @@
-# Distributed scan planning on one Ray host
+# Distributed scan planning on Ray
 
-Grouping 64 small fragments into eight worker-planned tasks lowered p95 latency
-in all 12 workloads with that layout. Splitting two large fragments into eight
-tasks raised p95 in all 12. Each of the four alternatives exceeded the proposed
-5% p95 regression limit somewhere in this run. The issue's thresholds are
+On one physical host, grouping 64 small fragments into eight worker-planned tasks
+lowered p95 latency in all 12 workloads with that layout. Splitting two large
+fragments into eight tasks raised p95 in all 12. Each of the four alternatives
+exceeded the proposed 5% p95 regression limit somewhere in this run. The thresholds are
 still under discussion. [Threshold proposal](https://github.com/lance-format/lance/issues/11499#issuecomment-7263823485)
 
 [Reproduce the run](../README.md#reproduce)
@@ -61,3 +61,19 @@ startup outside the per-query timing window. The measurements
 cover warm local storage and single-host Ray transport. The local report includes
 first-batch latency, CPU, peak RSS, assignment sizes, index searches, bytes
 read and task skew. [Measurement definitions](../README.md#timed-protocol)
+
+## Cross-node correctness
+
+Two untimed checks exercised all five strategies on the 64-fragment fixture
+with partial BTree coverage and sparse deletions. The first ran a driver-only
+Ray node and two worker nodes on one physical host. The second used two
+physical hosts, each with one actor, with the driver on the first host.
+Ray node IDs and hostnames confirmed actor placement. In the two-host check,
+Ray sent assignments and Arrow results over an SSH tunnel. Each machine read
+a local copy of snapshot 5, with every fixture file verified by SHA-256.
+
+On both topologies, each strategy matched the schema and unordered rows of
+an unsplit scan for both predicates (247 selective rows and 235,851 broad
+rows). Each actor processed 32 per-fragment tasks or four sized tasks per
+query. The latency figures above come from the single-host timed campaign.
+[Reproduce the placement check and compare a native implementation](../cluster.md)

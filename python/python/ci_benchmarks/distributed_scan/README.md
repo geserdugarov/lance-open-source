@@ -7,6 +7,8 @@ provides measurements for the portable scan task proposal. [Lance issue #11499](
 
 [Read the single-host results](results/README.md)
 
+[Cross-node correctness check and comparison protocol](cluster.md)
+
 ## Reproduce
 
 From a Linux checkout of this branch, install the repository's Rust
