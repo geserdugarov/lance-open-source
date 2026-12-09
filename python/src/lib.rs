@@ -392,6 +392,8 @@ fn lance(py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
 
     register_datagen(py, m)?;
+    #[cfg(feature = "distributed-scan-bench")]
+    scanner::benchmark::register(py, m)?;
     register_indices(py, m)?;
     Ok(())
 }

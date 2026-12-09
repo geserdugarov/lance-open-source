@@ -17,6 +17,9 @@
 
 //! Python scanner configuration and search filter bindings.
 
+#[cfg(feature = "distributed-scan-bench")]
+pub(crate) mod benchmark;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 

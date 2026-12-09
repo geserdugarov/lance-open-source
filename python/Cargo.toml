@@ -84,6 +84,7 @@ bytes = "1.11.1"
 [features]
 default = ["extension-module", "stable-abi"]
 datagen = ["lance-datagen"]
+distributed-scan-bench = []
 extension-module = ["pyo3/extension-module"]
 # Free-threaded CPython cannot load abi3 extensions, so its wheels (e.g.
 # cp315t) are built with `--no-default-features --features free-threaded`.

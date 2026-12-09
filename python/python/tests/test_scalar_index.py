@@ -684,6 +684,45 @@ def test_indexed_vector_scan(indexed_dataset: lance.LanceDataset, data_table: pa
     check_result(scanner.to_table())
 
 
+def test_prepared_reads_with_partial_index_and_fragment_slices(tmp_path):
+    from lance import _distributed_scan_bench as adapter
+
+    if not hasattr(adapter, "prepare"):
+        pytest.skip(
+            "requires distributed-scan-bench (https://github.com/lance-format/lance/issues/11499)"
+        )
+    path = tmp_path / "partial"
+    ds = lance.write_dataset(
+        pa.table({"id": range(6), "key": [1, 0, 0, 0, 1, None]}), path
+    )
+    ds.create_scalar_index("key", "BTREE")
+    ds = lance.write_dataset(
+        pa.table({"id": range(6, 12), "key": [None, 1, 0, 1, 0, 1]}),
+        path,
+        mode="append",
+    )
+    scanner = ds.scanner(columns=["id"], filter="key = 1", late_materialization=False)
+    scopes = [
+        ([0], [(0, 0, 2)]),
+        ([0], [(0, 2, 2)]),
+        ([0, 1], [(0, 4, 2), (1, 0, 3)]),
+        ([1], None),
+    ]
+    plans, searches, residuals, size = adapter.prepare(scanner, scopes)
+    assert (searches, residuals) == (1, 1)
+    assert size > 0
+    expected = [[0], [], [4, 7], [7, 9, 11]]
+    for plan, ids in zip(plans, expected, strict=True):
+        stats = []
+        with adapter.read_prepared(ds, plan, ["id"], 2, stats.append) as reader:
+            assert reader.read_all()["id"].to_pylist() == ids
+        assert len(stats) == 1
+        assert stats[0].all_counts.get("scalar_index_evaluations", 0) == 0
+    ds.delete("id = 0")
+    with pytest.raises(ValueError, match="requires dataset.*version"):
+        adapter.read_prepared(ds, plans[0], ["id"], 2, lambda stats: None)
+
+
 def test_partly_indexed_prefiltered_search(tmp_path):
     # Regresses a case where the vector index is ahead of a scalar index.  The scalar
     # index wants to be used as a prefilter but we have to make sure to scan the
