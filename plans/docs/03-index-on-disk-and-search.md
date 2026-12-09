@@ -550,7 +550,8 @@ returns an independent `UInt64` array with the same addresses. [Python dataset A
 Rust retains `with_row_addr_prefilter` as a deprecated alias with those same
 `_rowid` semantics. The separate `with_physical_row_addr_prefilter` and
 `with_fragment_slices` APIs select physical `_rowaddr` values for scans;
-their physical selection path rejects ANN and FTS at this baseline.
+their physical selection path rejects ANN and FTS at this baseline. Python's
+`fragment_slices` scan argument was added after this revision.
 
 Internally, scalar index masks carry a `MaskDomain`. A filter combining
 stable-ID and address-domain results resolves the IDs to physical addresses.
