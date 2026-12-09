@@ -5,21 +5,25 @@ does fragment size change the answer? This benchmark executes five strategies
 with the same Lance snapshot, projection, workers and result transport. It
 provides measurements for the portable scan task proposal. [Lance issue #11499](https://github.com/lance-format/lance/issues/11499)
 
+[Read the single-host results](results/README.md) · [Per-case CSV](results/summary.csv) · [Raw JSON (gzip)](results/ray-matrix.json.gz)
+
+[Cross-node correctness check and comparison protocol](cluster.md)
+
 ## Reproduce
 
-From a Linux checkout of this branch, install the repository's Rust toolchain,
-`uv` and `protoc`, then run the following from the repository root.
+From a Linux checkout of this branch, install the repository's Rust
+toolchain, `uv` (tested with 0.13.13) and `protoc`, then run the following
+from the repository root.
 Ray is pinned in the optional `distributed-scan` dependency group. [Python setup](../../../AGENTS.md)
 
 ```sh
 cd python
-make install PYTHON=3.12
-uv sync --locked --group distributed-scan
-uv run --group distributed-scan maturin develop --uv --profile release-with-debug
+MATURIN_PEP517_ARGS='--profile release-with-debug' \
+    make install UV_SYNC='uv sync --locked --python 3.12 --group distributed-scan --reinstall-package pylance'
 export LANCE_CPU_THREADS=2 LANCE_IO_THREADS=2 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
-uv run --group distributed-scan python -m ci_benchmarks.distributed_scan.ray_benchmark \
+uv run --no-sync python -m ci_benchmarks.distributed_scan.ray_benchmark \
     --campaign matrix --output /tmp/dscan.json.gz
-uv run --group distributed-scan python -m ci_benchmarks.distributed_scan.report /tmp/dscan.json.gz > /tmp/dscan.csv
+uv run --no-sync python -m ci_benchmarks.distributed_scan.report /tmp/dscan.json.gz > /tmp/dscan.csv
 ```
 
 For a two-actor smoke run, replace `--campaign matrix` with `--campaign smoke`.
