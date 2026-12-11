@@ -285,7 +285,7 @@ class _Worker:
                 f"but opened version {dataset.version}"
             )
         fragments = []
-        for fragment_id in task["fragment_ids"]:
+        for fragment_id in task["fragment_ids"] or ():
             fragment = dataset.get_fragment(fragment_id)
             if fragment is None:
                 raise ValueError(

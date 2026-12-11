@@ -79,6 +79,11 @@ of fragments with residual filters, and the total encoded selection bytes.
 Arrow batch reader. Both transports use this interface. The baseline and
 worker strategies work through the ordinary dataset scanner.
 
+The scan task strategies run on a build that provides the experimental
+`LanceDataset._plan_scan_tasks` and `_execute_scan_task` entry points. The
+campaigns leave them out by default: name `task-fragment` and `task-sized`
+with `--arm` or `--arms`.
+
 ### Verify the build under test
 
 Run the test file from the benchmark checkout with the target build's
@@ -109,8 +114,13 @@ eight actors also matched its schema and unordered rows for every query.
 | `worker-sized` | Divide the scan into row-capped splits with the scanner's `plan_splits` | Run the same filtered scanner on the split's fragment slices |
 | `prepared-fragment` | Evaluate the native index plan once, then serialize each candidate's physical selection and residual filter | Decode the task and read its selected rows, evaluating the residual on uncovered rows |
 | `prepared-sized` | Intersect the same native plan with each of those splits | Execute the scoped plan and project the requested columns |
+| `task-fragment` | Plan one scan task per candidate fragment with `_plan_scan_tasks` and send the shared descriptor with each task's assignment | Run the task with `_execute_scan_task`, which applies every predicate |
+| `task-sized` | Plan the same scan with a cap on each task's physical rows | Run the task the same way |
 
-The strategies share the same early-materialization setting and batch size.
+The baseline, worker and prepared strategies share the same
+early-materialization setting and batch size. A scan task reads with the
+build's defaults for both and reports no scan statistics, so its worker index
+searches, scan bytes and scanned rows are empty.
 The Ray campaign uses round-robin assignment and one outstanding Arrow batch
 request per actor and query. Each prepared task carries a snapshot-bound filtered-read
 protobuf. An explicit empty selection produces an empty stream. Early

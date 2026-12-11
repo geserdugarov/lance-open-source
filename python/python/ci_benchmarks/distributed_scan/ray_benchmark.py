@@ -42,7 +42,12 @@ from ci_benchmarks.distributed_scan.fixtures import (
     get_fixture,
 )
 from ci_benchmarks.distributed_scan.harness import assert_same_multiset
-from ci_benchmarks.distributed_scan.planning import ARMS, native_benchmark, plan_tasks
+from ci_benchmarks.distributed_scan.planning import (
+    ARMS,
+    DEFAULT_ARMS,
+    plan_tasks,
+    require_build_support,
+)
 from ci_benchmarks.distributed_scan.ray_worker import ScanActor
 
 
@@ -108,9 +113,12 @@ def run_query(
                     raise AssertionError("Tasks returned different schemas")
                 schema = end["schema"]
                 task_times.append(end["active_s"])
-                searches += end["index_searches"]
-                scan_bytes += end["scan_bytes"]
-                rows_scanned += end["rows_scanned"]
+                if end["index_searches"] is None:
+                    searches = scan_bytes = rows_scanned = None
+                else:
+                    searches += end["index_searches"]
+                    scan_bytes += end["scan_bytes"]
+                    rows_scanned += end["rows_scanned"]
                 if queues[i]:
                     submit(i, queues[i].popleft())
         else:
@@ -278,8 +286,8 @@ def campaign(args, repetition, series, output):
     os.environ["RAY_ENABLE_UV_RUN_RUNTIME_ENV"] = "0"
     import ray
 
-    if any(arm.startswith("prepared-") for arm in args.arms):
-        native_benchmark()
+    for arm in args.arms:
+        require_build_support(arm)
     build = build_identity()
     record = {
         "campaign": args.campaign,
@@ -458,7 +466,7 @@ def main(argv=None):
     if args.baseline_only:
         args.arms = ["baseline"]
     else:
-        args.arms = list(dict.fromkeys(["baseline", *(args.arms or ARMS)]))
+        args.arms = list(dict.fromkeys(["baseline", *(args.arms or DEFAULT_ARMS)]))
     defaults = {
         "smoke": dict(
             rows=4096,
