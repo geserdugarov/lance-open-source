@@ -862,6 +862,27 @@ impl Scanner {
         (early_expr, Some(late_expr))
     }
 
+    /// The optimized filter split into the predicate planned before
+    /// materialization and the deferred `_rowoffset` predicate, if any.
+    pub(super) fn optimized_expr_filter(
+        &self,
+        fts_document_granularity: Option<DocumentGranularity>,
+    ) -> Result<Option<(Expr, Option<Expr>)>> {
+        let Some(filter) = self.filter.expr_filter.as_ref() else {
+            return Ok(None);
+        };
+        let filter_schema =
+            self.filterable_schema_with_fts_granularity(fts_document_granularity)?;
+        let planner = Planner::new(filter_schema.clone());
+        let derived_columns = inlinable_derived_columns(&self.projection_plan, &filter_schema)?;
+        let expr = planner.optimize_expr(filter.to_datafusion_with_arrow(
+            self.dataset.schema(),
+            || Ok(filter_schema.clone()),
+            &derived_columns,
+        )?)?;
+        Ok(Some(self.split_row_offset_predicate(expr)))
+    }
+
     pub(super) async fn create_filter_plan(
         &self,
         use_scalar_index: bool,
@@ -869,17 +890,9 @@ impl Scanner {
         fts_document_granularity: Option<DocumentGranularity>,
     ) -> Result<FilterPlan> {
         // Check expr filter
-        let filter_plan = if let Some(filter) = self.filter.expr_filter.as_ref() {
-            let filter_schema =
-                self.filterable_schema_with_fts_granularity(fts_document_granularity)?;
-            let planner = Planner::new(filter_schema.clone());
-            let derived_columns = inlinable_derived_columns(&self.projection_plan, &filter_schema)?;
-            let expr = planner.optimize_expr(filter.to_datafusion_with_arrow(
-                self.dataset.schema(),
-                || Ok(filter_schema.clone()),
-                &derived_columns,
-            )?)?;
-            let (early_expr, late_expr) = self.split_row_offset_predicate(expr);
+        let filter_plan = if let Some((early_expr, late_expr)) =
+            self.optimized_expr_filter(fts_document_granularity)?
+        {
             let index_info = self
                 .dataset
                 .scalar_index_info_for_filter(

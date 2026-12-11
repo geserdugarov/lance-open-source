@@ -110,8 +110,9 @@ with the same bit pattern. Keep fragments with inconclusive statistics.
 For a Rust runner using a custom filter function, register it in each
 process that plans the filter string. Each worker applies the bound
 predicate and the snapshot's deletions, then streams Arrow batches with
-bounded queues. Compare one scanner per fragment with one per fragment
-group. Sum `scalar_index_evaluations` from each scan's
+bounded queues. Compare one scanner per fragment with the size-bounded
+splits from `plan_splits`, which packs small fragments and cuts large ones
+into physical row ranges. Sum `scalar_index_evaluations` from each scan's
 `ScanStatistics.all_counts`, treating an absent key as zero. This counts
 repeated scalar searches even when the index is warm.
 [Fragment pruning and filter registration](docs/06-distributed-current-state.md#snapshot-boundaries) · [Scan counters](../python/python/lance/lance/__init__.pyi)

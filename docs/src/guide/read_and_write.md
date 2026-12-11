@@ -597,6 +597,52 @@ Overlapping slices return each row once, and rows follow scan order rather
 than slice order. A fragment scope is intersected with the slices. Vector,
 full-text and MinHash searches are not supported, nor is legacy storage.
 
+### Plan scan splits
+
+To divide a scan among workers, ask the scanner for splits of fragment
+slices. Consecutive fragments share a split while they fit the caps, and a
+larger fragment is cut into ranges. `max_rows` counts physical rows,
+deleted ones included. `max_bytes` caps each split's share, prorated by
+physical rows, of the sizes of the data files its scan may read. Files of
+the columns the simplified filter references, a deferred `_rowoffset`
+predicate included, count even when a worker answers the filter from an
+index. As with compaction's `max_source_bytes`, a size the dataset
+handle learned by opening a file counts like one recorded in the manifest.
+A split holds at least one row, so its estimate can exceed the cap, and a
+worker's storage reads can exceed the estimate.
+Planning prunes fragments with index metadata but evaluates no filter. Each
+worker must scan its split at the same dataset version, with the same
+filter and columns. Bind values such as `now()` as literals first.
+
+=== "Python"
+
+    ```python
+    scanner = ds.scanner(columns=["image"], filter="label = 2")
+    for split in scanner.plan_splits(max_rows=1_000_000, max_bytes=256 << 20):
+        # On a worker, with the dataset opened at the same version:
+        table = ds.to_table(
+            columns=["image"], filter="label = 2", fragment_slices=split
+        )
+    ```
+
+=== "Rust"
+
+    ```rust
+    use lance::dataset::scanner::SplitOptions;
+
+    let mut planner = ds.scan();
+    planner.project(&["image"])?.filter("label = 2")?;
+    let options = SplitOptions {
+        max_rows: Some(1_000_000),
+        max_bytes: Some(256 << 20),
+    };
+    let splits = planner.plan_splits(&options).await?;
+    ```
+
+Searches, limits, offsets, ordering, aggregates, existing fragment slices
+and legacy storage are not supported, and a plan holds at most 100,000
+splits.
+
 ### Count matches while reading a page in Rust
 
 Use `Scanner::try_into_stream_with_metadata` when a caller needs both a page

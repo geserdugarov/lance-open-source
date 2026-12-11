@@ -25,6 +25,7 @@ mod pagination_exec;
 mod pagination_fts;
 mod plan;
 mod source;
+mod split;
 #[cfg(test)]
 pub mod test_dataset;
 mod vector;
@@ -45,6 +46,7 @@ pub use pagination::{
     decode_page_token_snapshot_version, encode_page_token,
 };
 pub use source::TakeOperation;
+pub use split::SplitOptions;
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
