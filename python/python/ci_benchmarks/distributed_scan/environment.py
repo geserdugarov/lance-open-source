@@ -17,6 +17,8 @@ import lance
 import numpy as np
 import pyarrow as pa
 
+from ci_benchmarks.distributed_scan.planning import DEFAULT_ADAPTER
+
 
 def _git(directory: Path, *args: str) -> Optional[str]:
     try:
@@ -40,30 +42,56 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _source_identity(directory: Path) -> Dict[str, Any]:
+    # A wheel inside a checkout's .venv belongs to the installed distribution.
+    # Only a tracked package file ties its executable source to that checkout.
+    if (
+        _git(directory, "ls-files", "--error-unmatch", "--", "__init__.py")
+        == "__init__.py"
+    ):
+        revision = _git(directory, "rev-parse", "HEAD")
+        status = _git(directory, "status", "--porcelain")
+    else:
+        revision = status = None
+    return {
+        "source_revision": revision,
+        "source_dirty": None if status is None else bool(status),
+    }
+
+
+def import_paths() -> Dict[str, str]:
+    """Resolve the actual packages and extension loaded by a local process."""
+    return {
+        "harness": str(Path(__file__).resolve().parent),
+        "lance_package": str(Path(lance.__file__).resolve().parent),
+        "native_extension": str(Path(lance.lance.__file__).resolve()),
+    }
+
+
 def build_identity(hash_artifacts: bool = True) -> Dict[str, Any]:
     """Versions, native artifact and source revision of the Lance under test.
 
     Hashing the native extension identifies the exact binary even when the
     version string is shared by several local builds.
     """
-    package_dir = Path(lance.__file__).resolve().parent
-    native = sorted(package_dir.glob("lance*.so")) + sorted(package_dir.glob("*.pyd"))
-    artifacts = [
-        {
-            "path": str(path),
-            "size_bytes": path.stat().st_size,
-            "sha256": _sha256(path) if hash_artifacts else None,
-        }
-        for path in native
-    ]
-    revision = _git(package_dir, "rev-parse", "HEAD")
-    status = _git(package_dir, "status", "--porcelain") if revision else None
+    paths = import_paths()
+    native = Path(paths["native_extension"])
     return {
+        **_source_identity(Path(paths["lance_package"])),
+        "harness": {
+            "path": paths["harness"],
+            **_source_identity(Path(paths["harness"])),
+        },
         "lance_version": lance.__version__,
-        "lance_package": str(package_dir),
-        "native_artifacts": artifacts,
-        "source_revision": revision,
-        "source_dirty": None if status is None else bool(status),
+        "lance_package": paths["lance_package"],
+        "planning_adapter": os.environ.get("DSCAN_PLANNING_ADAPTER", DEFAULT_ADAPTER),
+        "native_artifacts": [
+            {
+                "path": str(native),
+                "size_bytes": native.stat().st_size,
+                "sha256": _sha256(native) if hash_artifacts else None,
+            }
+        ],
         "pyarrow_version": pa.__version__,
         "numpy_version": np.__version__,
         "python_version": sys.version,

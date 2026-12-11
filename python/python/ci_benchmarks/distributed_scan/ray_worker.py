@@ -9,8 +9,8 @@ import time
 import lance
 
 from ci_benchmarks.distributed_scan import resources
-from ci_benchmarks.distributed_scan.environment import lance_settings
-from ci_benchmarks.distributed_scan.worker import io_record
+from ci_benchmarks.distributed_scan.environment import import_paths, lance_settings
+from ci_benchmarks.distributed_scan.planning import open_task_reader
 
 
 class ScanActor:
@@ -23,6 +23,7 @@ class ScanActor:
         return {
             "pid": self.begin_measurement()["pid"],
             "lance_version": lance.__version__,
+            "imports": import_paths(),
             "settings": lance_settings(),
         }
 
@@ -34,7 +35,7 @@ class ScanActor:
 
     def usage(self):
         io = (
-            io_record(self.dataset.io_stats_incremental())
+            resources.io_record(self.dataset.io_stats_incremental())
             if self.dataset is not None
             else {"read_iops": 0, "read_bytes": 0}
         )
@@ -48,20 +49,13 @@ class ScanActor:
     def pull(self, query_id, payload):
         started = time.perf_counter()
         if payload is not None:
-            uri, version, ids, columns, predicate, mask, batch_size = pickle.loads(
-                payload
+            task = pickle.loads(payload)
+            dataset = lance.dataset(
+                task["uri"], version=task["version"], session=self.session
             )
-            dataset = lance.dataset(uri, version=version, session=self.session)
             self.dataset = dataset
             stats = []
-            reader = dataset.scanner(
-                fragments=[dataset.get_fragment(fid) for fid in ids],
-                columns=columns,
-                filter=predicate,
-                row_addr_allowlist=mask,
-                batch_size=batch_size,
-                scan_stats_callback=stats.append,
-            ).to_reader()
+            reader = open_task_reader(dataset, task, stats.append)
             self.readers[query_id] = (reader, stats, 0.0)
 
         reader, stats, active = self.readers[query_id]
@@ -79,6 +73,7 @@ class ScanActor:
                     "scalar_index_evaluations", 0
                 ),
                 "scan_bytes": stats[0].bytes_read,
+                "rows_scanned": stats[0].all_counts.get("rows_scanned", 0),
             }
         self.readers[query_id] = (reader, stats, active + time.perf_counter() - started)
         return batch, None

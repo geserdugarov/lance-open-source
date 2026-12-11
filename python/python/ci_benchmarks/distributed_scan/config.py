@@ -16,6 +16,8 @@ from dataclasses import dataclass
 from multiprocessing.synchronize import SEM_VALUE_MAX
 from typing import Any, Dict, List, Optional
 
+from ci_benchmarks.distributed_scan.planning import ARMS as PLANNING_ARMS
+
 # Keys are drawn from [0, KEY_CARDINALITY), so every key value repeats and a
 # projection of `key` alone keeps many duplicate rows.
 KEY_CARDINALITY = 1000
@@ -41,7 +43,7 @@ PROJECTIONS: Dict[str, List[str]] = {
 }
 
 CACHE_STATES = ("cold", "warm")
-ARMS = ("fragment",)
+ARMS = (*PLANNING_ARMS, "fragment")
 
 # Lance plans scans with batch sizes up to u32::MAX rows.
 BATCH_SIZE_MAX = 2**32 - 1
@@ -116,12 +118,15 @@ class FixtureSpec:
     deletions: str
     # Number of fragments; ``None`` selects the layout default.
     fragments: Optional[int] = None
+    id_zonemap: bool = False
 
     def __post_init__(self):
         _require_int("rows", self.rows, 1, ROWS_MAX)
         _require_choice("layout", self.layout, LAYOUTS)
         _require_choice("index_coverage", self.index_coverage, INDEX_COVERAGES)
         _require_choice("deletions", self.deletions, DELETIONS)
+        if not isinstance(self.id_zonemap, bool):
+            raise ValueError(f"id_zonemap must be a bool, got {self.id_zonemap!r}")
         if self.fragments is not None:
             _require_int("fragments", self.fragments, 1, FRAGMENTS_MAX)
         fragments = self.fragment_count
@@ -229,7 +234,7 @@ class PoolConfig:
 class RunConfig:
     """How queries are issued against a started pool."""
 
-    arm: str = "fragment"
+    arm: str = "baseline"
     cache_state: str = "warm"
     # Queries in flight at the same time.
     concurrent_queries: int = 1
@@ -244,9 +249,11 @@ class RunConfig:
     verify: bool = False
     # Fail if no worker message arrives for this long while work is pending.
     idle_timeout_s: float = 300.0
+    target_rows: int = 32768
 
     def __post_init__(self):
         _require_choice("arm", self.arm, ARMS)
+        _require_int("target_rows", self.target_rows, 1)
         _require_choice("cache_state", self.cache_state, CACHE_STATES)
         if self.cache_state == "cold" and not hasattr(os, "posix_fadvise"):
             raise ValueError(

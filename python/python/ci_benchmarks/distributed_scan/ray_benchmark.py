@@ -9,40 +9,41 @@ import argparse
 import gc
 import gzip
 import json
+import multiprocessing
 import os
 import random
-import shutil
-import tempfile
 import threading
 import time
-from collections import deque
+from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
-from dataclasses import asdict, replace
+from dataclasses import asdict
 from datetime import datetime, timezone
 from itertools import product
 from pathlib import Path
+from uuid import uuid4
 
 import lance
 import pyarrow as pa
 
 from ci_benchmarks.distributed_scan import resources
-from ci_benchmarks.distributed_scan.config import FixtureSpec, QuerySpec
+from ci_benchmarks.distributed_scan.config import BATCH_SIZE_MAX, FixtureSpec, QuerySpec
 from ci_benchmarks.distributed_scan.environment import (
     build_identity,
     hardware,
+    import_paths,
     lance_settings,
 )
 from ci_benchmarks.distributed_scan.fixtures import (
     DATA_FINGERPRINT_KEY,
     FIXTURE_REVISION,
     INDEX_FINGERPRINT_KEY,
+    fragment_sizes,
     get_fixture,
 )
 from ci_benchmarks.distributed_scan.harness import assert_same_multiset
-from ci_benchmarks.distributed_scan.planning import ARMS, plan_tasks
+from ci_benchmarks.distributed_scan.planning import ARMS, native_benchmark, plan_tasks
 from ci_benchmarks.distributed_scan.ray_worker import ScanActor
-from ci_benchmarks.distributed_scan.worker import io_record
 
 
 def run_query(
@@ -72,7 +73,7 @@ def run_query(
     batches = []
     schema = None
     task_times = []
-    searches = scan_bytes = rows = arrow_bytes = 0
+    searches = scan_bytes = rows_scanned = rows = arrow_bytes = 0
     first_batch_s = close_s = None
 
     def submit(actor_id, payload):
@@ -109,6 +110,7 @@ def run_query(
                 task_times.append(end["active_s"])
                 searches += end["index_searches"]
                 scan_bytes += end["scan_bytes"]
+                rows_scanned += end["rows_scanned"]
                 if queues[i]:
                     submit(i, queues[i].popleft())
         else:
@@ -134,6 +136,7 @@ def run_query(
         "payload_bytes": sum(map(len, payloads)),
         "worker_index_searches": searches,
         "worker_scan_bytes": scan_bytes,
+        "worker_rows_scanned": rows_scanned,
         "rows": rows,
         "arrow_bytes": arrow_bytes,
     }
@@ -145,7 +148,9 @@ def run_query(
     return result, output
 
 
-def measure(actors, fixture, columns, predicate, args, arm, concurrent, reference):
+def measure(
+    actors, fixture, columns, predicate, args, arm, concurrent, reference, cache_state
+):
     import ray
 
     ray.get([actor.reset.remote() for actor in actors])
@@ -161,7 +166,7 @@ def measure(actors, fixture, columns, predicate, args, arm, concurrent, referenc
             predicate,
             args.batch_size,
             args.target_rows,
-            arm,
+            "baseline" if arm == "baseline-repeat" else arm,
             query_id,
             **kwargs,
         )
@@ -170,6 +175,9 @@ def measure(actors, fixture, columns, predicate, args, arm, concurrent, referenc
     assert_same_multiset(output, reference)
     del output
     waves = []
+    driver_io = Counter()
+    actor_io = [Counter() for _ in actors]
+    actor_peaks = [0] * len(actors)
     with ThreadPoolExecutor(max_workers=concurrent) as pool:
 
         def wave():
@@ -185,43 +193,75 @@ def measure(actors, fixture, columns, predicate, args, arm, concurrent, referenc
                 raise AssertionError("Timed query row count differs from reference")
             return queries
 
-        wave()  # Warm the same number of simultaneous queries as the timed waves.
+        if cache_state == "warm":
+            wave()
         gc.collect()
-        ray.get([actor.begin_measurement.remote() for actor in actors])
-        dataset.io_stats_incremental()
         for _ in range(args.queries // concurrent):
+            if cache_state == "fresh":
+                ray.get([actor.reset.remote() for actor in actors])
+                session = lance.Session()
+                dataset = lance.dataset(
+                    fixture.uri, version=fixture.version, session=session
+                )
+            actor_before = ray.get(
+                [actor.begin_measurement.remote() for actor in actors]
+            )
+            dataset.io_stats_incremental()
             peak_reset = resources.reset_peak_rss()
             before = resources.snapshot(peak_reset)
+            start = time.perf_counter()
             queries = wave()
+            elapsed = time.perf_counter() - start
             driver = resources.phase_delta(before, resources.snapshot(peak_reset))
+            driver_io.update(resources.io_record(dataset.io_stats_incremental()))
+            actor_after = ray.get([actor.usage.remote() for actor in actors])
+            actor_cpu = []
+            for i, (begin, end) in enumerate(zip(actor_before, actor_after)):
+                delta = resources.phase_delta(begin, end)
+                actor_cpu.append(delta["cpu_user_s"] + delta["cpu_system_s"])
+                actor_io[i].update(end["storage_io"])
+                actor_peaks[i] = max(actor_peaks[i], end["peak_rss_bytes"])
             waves.append(
                 {
                     "queries": queries,
+                    "elapsed_s": elapsed,
+                    "actor_cpu_s": actor_cpu,
                     "driver_cpu_s": driver["cpu_user_s"] + driver["cpu_system_s"],
+                    "driver_rss_bytes_start": driver["rss_bytes_start"],
                     "driver_peak_rss_bytes": driver["peak_rss_bytes"],
                     "driver_peak_rss_scope": driver["peak_rss_scope"],
                 }
             )
-    actor_usage = ray.get([actor.usage.remote() for actor in actors])
     return {
         "arm": arm,
         "concurrent": concurrent,
+        "cache_state": cache_state,
         "verified_rows": reference.num_rows,
-        "actor_peak_rss_bytes": [item["peak_rss_bytes"] for item in actor_usage],
-        "actor_storage_io": [item["storage_io"] for item in actor_usage],
-        "driver_storage_io": io_record(dataset.io_stats_incremental()),
+        "actor_peak_rss_bytes": actor_peaks,
+        "actor_storage_io": actor_io,
+        "driver_storage_io": driver_io,
         "waves": waves,
     }
 
 
-def zonemap_fixture(data_dir, destination):
-    base = get_fixture(data_dir, FixtureSpec(262144, "tiny", "absent", "none"))
-    # The generator validates the original index definitions on every reuse.
-    path = Path(destination) / "range.lance"
-    shutil.copytree(base.uri, path)
-    dataset = lance.dataset(path)
-    dataset.create_scalar_index("id", "ZONEMAP")
-    return replace(base, uri=str(path), version=dataset.version)
+def pruned_range(fixture):
+    live = fixture.fragment_ids
+    boundary = (
+        len(fixture.indexed_fragment_ids)
+        if fixture.spec.index_coverage == "partial"
+        else len(live) // 2
+    )
+    # Cross the BTree boundary whenever two retained fragments still allow pruning.
+    # With two large fragments choose the second, uncovered fragment in a partial index.
+    candidates = (
+        live[boundary - 1 : boundary + 1]
+        if len(live) > 2
+        else live[boundary : boundary + 1]
+    )
+    sizes = fragment_sizes(fixture.spec)
+    start = sum(sizes[: candidates[0]])
+    stop = sum(sizes[: candidates[-1] + 1])
+    return f"id >= {start} AND id < {stop} AND key >= 50", candidates
 
 
 def write_results(path, record):
@@ -232,18 +272,24 @@ def write_results(path, record):
     tmp.replace(path)
 
 
-def campaign(args):
+def campaign(args, repetition, series, output):
     # All actors share the driver's installed checkout and interpreter. Ray's
     # uv hook otherwise packages the source tree, including the native library.
     os.environ["RAY_ENABLE_UV_RUN_RUNTIME_ENV"] = "0"
     import ray
 
+    if any(arm.startswith("prepared-") for arm in args.arms):
+        native_benchmark()
     build = build_identity()
-    build.pop("lance_package")
-    for artifact in build["native_artifacts"]:
-        artifact["path"] = Path(artifact["path"]).name
     record = {
         "campaign": args.campaign,
+        "series": series,
+        "repetition": repetition,
+        "repetitions": args.repetitions,
+        "complete": False,
+        "baseline_only": args.baseline_only,
+        "arms": args.arms,
+        "driver_pid": os.getpid(),
         "started_utc": datetime.now(timezone.utc).isoformat(),
         "build": build,
         "hardware": hardware(),
@@ -253,7 +299,7 @@ def campaign(args):
         "batch_size": args.batch_size,
         "target_rows": args.target_rows,
         "measured_queries_per_case": args.queries,
-        "mode_order_seed": 11499,
+        "mode_order_seed": args.seed + repetition - 1,
         "fixture_revision": FIXTURE_REVISION,
         "cases": [],
     }
@@ -271,11 +317,13 @@ def campaign(args):
         remote_actor = ray.remote(num_cpus=1)(ScanActor)
         actors = [remote_actor.remote() for _ in range(args.actors)]
         identities = ray.get([a.reset.remote() for a in actors])
+        driver_paths = import_paths()
         if len({a["pid"] for a in identities} | {os.getpid()}) != args.actors + 1:
             raise RuntimeError("Expected distinct driver and actor processes")
         if any(
             a["settings"] != record["driver_settings"]
             or a["lance_version"] != build["lance_version"]
+            or a["imports"] != driver_paths
             for a in identities
         ):
             raise RuntimeError(
@@ -283,21 +331,17 @@ def campaign(args):
             )
         record["actor_processes"] = identities
         record["ray_and_actor_startup_s"] = time.perf_counter() - started
-        if args.campaign == "smoke":
-            grid = [("tiny", "partial")]
-        else:
-            grid = product(("tiny", "large"), ("complete", "partial", "absent"))
 
-        def compare(fixture, label, columns, predicate, modes, concurrency):
+        def compare(fixture, label, columns, predicate, expected_candidates=None):
             ds = lance.dataset(fixture.uri, version=fixture.version)
             reference = ds.to_table(columns=columns, filter=predicate)
-            if label == "id-range" and (
-                reference.num_rows != 8192
-                or list(ds.fragment_ids(filter=predicate)) != [2, 3]
+            if expected_candidates is not None and any(
+                arm != "baseline" for arm in args.arms
             ):
-                raise AssertionError(
-                    "Expected 8,192 rows in ZoneMap candidates 2 and 3"
-                )
+                if list(ds.fragment_ids(filter=predicate)) != expected_candidates:
+                    raise AssertionError(
+                        f"Expected ZoneMap to retain fragments {expected_candidates}"
+                    )
             if "early_close_s" not in record:
                 early, _ = run_query(
                     actors,
@@ -314,8 +358,8 @@ def campaign(args):
                 if early["close_s"] is None:
                     raise AssertionError("Early-close check produced no batch")
                 record["early_close_s"] = early["close_s"]
-            for concurrent in concurrency:
-                order = list(modes)
+            for concurrent, cache_state in product(args.concurrency, args.cache_states):
+                order = [*args.arms, "baseline-repeat"]
                 ordering.shuffle(order)
                 for arm in order:
                     case = measure(
@@ -327,6 +371,7 @@ def campaign(args):
                         arm,
                         concurrent,
                         reference,
+                        cache_state,
                     )
                     case.update(
                         fixture=asdict(fixture.spec),
@@ -337,8 +382,9 @@ def campaign(args):
                         predicate=predicate,
                         live_rows=fixture.live_rows,
                         indexed_key_fragments=len(fixture.indexed_fragment_ids),
+                        expected_candidate_ids=expected_candidates,
                         data_sha256=ds.config()[DATA_FINGERPRINT_KEY],
-                        key_index_sha256=ds.config()[INDEX_FINGERPRINT_KEY],
+                        index_files_sha256=ds.config()[INDEX_FINGERPRINT_KEY],
                     )
                     record["cases"].append(case)
                     print(
@@ -350,46 +396,136 @@ def campaign(args):
                         f"rows={reference.num_rows}",
                         flush=True,
                     )
-                write_results(args.output, record)
+                write_results(output, record)
 
-        for layout, coverage in grid:
+        if args.campaign == "stress":
             fixture = get_fixture(
-                args.data_dir, FixtureSpec(args.rows, layout, coverage, "sparse")
+                args.data_dir,
+                FixtureSpec(args.rows, "tiny", "complete", "sparse", fragments=256),
             )
-            for scan in ("selective", "broad"):
-                query = QuerySpec(scan, "variable_width", args.batch_size)
-                compare(fixture, scan, query.columns, query.filter, ARMS, [1, 2])
-
-        with tempfile.TemporaryDirectory(dir=args.data_dir) as temporary:
-            fixture = zonemap_fixture(args.data_dir, temporary)
-            compare(
-                fixture,
-                "id-range",
-                ["id"],
-                "id >= 8192 AND id < 16384",
-                ["baseline", "worker-fragment"],
-                [1],
+            query = QuerySpec("selective", "variable_width", args.batch_size)
+            compare(fixture, "selective", query.columns, query.filter)
+        else:
+            grid = (
+                [("tiny", "partial")]
+                if args.campaign == "smoke"
+                else product(
+                    ("tiny", "large", "skewed"), ("complete", "partial", "absent")
+                )
             )
+            for layout, coverage in grid:
+                fixture = get_fixture(
+                    args.data_dir,
+                    FixtureSpec(args.rows, layout, coverage, "sparse", id_zonemap=True),
+                )
+                for scan in ("selective", "broad"):
+                    query = QuerySpec(scan, "variable_width", args.batch_size)
+                    compare(fixture, scan, query.columns, query.filter)
+                predicate, candidates = pruned_range(fixture)
+                compare(fixture, "pruned-broad", ["id"], predicate, candidates)
+    record["complete"] = True
+    write_results(output, record)
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--campaign", choices=["smoke", "matrix"], default="smoke")
+    parser.add_argument(
+        "--campaign", choices=["smoke", "matrix", "stress"], default="smoke"
+    )
     parser.add_argument("--data-dir", type=Path, default=Path.home() / "dscan-fixtures")
     parser.add_argument("--output", type=Path, default=Path("ray-results.json.gz"))
-    parser.add_argument("--rows", type=int, default=262144)
-    parser.add_argument("--target-rows", type=int, default=32768)
+    parser.add_argument("--rows", type=int)
+    parser.add_argument("--target-rows", type=int)
     parser.add_argument("--batch-size", type=int, default=8192)
-    parser.add_argument("--actors", type=int, default=2)
-    parser.add_argument("--queries", type=int, help="even number of timed queries/case")
-    args = parser.parse_args()
-    if args.queries is None:
-        args.queries = 2 if args.campaign == "smoke" else 20
-    if args.queries < 2 or args.queries % 2:
-        parser.error("--queries must be a positive multiple of two (query concurrency)")
-    if min(args.target_rows, args.batch_size, args.actors) <= 0 or args.rows < 64:
-        parser.error("target rows, batch size and actors must be positive; rows >= 64")
-    campaign(args)
+    parser.add_argument("--actors", type=int)
+    parser.add_argument(
+        "--queries", type=int, help="timed queries per case and repetition"
+    )
+    parser.add_argument("--concurrency", nargs="+", type=int)
+    parser.add_argument("--cache-states", nargs="+", choices=["warm", "fresh"])
+    parser.add_argument("--repetitions", type=int)
+    parser.add_argument("--seed", type=int, default=11499)
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument(
+        "--baseline-only",
+        action="store_true",
+        help="calibrate with two identical baseline arms",
+    )
+    modes.add_argument(
+        "--arms", nargs="+", choices=ARMS, help="strategies to compare with baseline"
+    )
+    args = parser.parse_args(argv)
+    if args.baseline_only:
+        args.arms = ["baseline"]
+    else:
+        args.arms = list(dict.fromkeys(["baseline", *(args.arms or ARMS)]))
+    defaults = {
+        "smoke": dict(
+            rows=4096,
+            target_rows=512,
+            actors=2,
+            concurrency=[1, 2],
+            cache_states=["warm"],
+            repetitions=1,
+            queries=2,
+        ),
+        "matrix": dict(
+            rows=262_144,
+            target_rows=32_768,
+            actors=4,
+            concurrency=[1, 4],
+            cache_states=["warm"],
+            repetitions=5,
+            queries=96,
+        ),
+        "stress": dict(
+            rows=16_777_216,
+            target_rows=262_144,
+            actors=8,
+            concurrency=[1, 8, 32],
+            cache_states=["warm", "fresh"],
+            repetitions=5,
+            queries=96,
+        ),
+    }[args.campaign]
+    for name, value in defaults.items():
+        if getattr(args, name) is None:
+            setattr(args, name, value)
+    if args.queries <= 0 or any(c <= 0 or args.queries % c for c in args.concurrency):
+        parser.error("--queries must be a positive multiple of every concurrency")
+    if len(set(args.concurrency)) != len(args.concurrency) or len(
+        set(args.cache_states)
+    ) != len(args.cache_states):
+        parser.error("each concurrency and cache state must appear only once")
+    if (
+        min(args.target_rows, args.batch_size, args.repetitions, args.actors) <= 0
+        or args.batch_size > BATCH_SIZE_MAX
+    ):
+        parser.error(
+            "target rows, batch size, repetitions and actors must be positive. "
+            "Batch size must fit u32"
+        )
+    if args.rows < (256 if args.campaign == "stress" else 64):
+        parser.error(
+            "each fragment needs at least one row (256 for stress, 64 otherwise)"
+        )
+    series = str(uuid4())
+    if args.repetitions == 1:
+        campaign(args, 1, series, args.output)
+        return
+    spawn = multiprocessing.get_context("spawn")
+    stem = args.output.name.removesuffix(".json.gz")
+    for repetition in range(1, args.repetitions + 1):
+        output = args.output.with_name(f"{stem}.r{repetition:02}.json.gz")
+        process = spawn.Process(
+            target=campaign, args=(args, repetition, series, output)
+        )
+        process.start()
+        process.join()
+        if process.exitcode != 0:
+            raise RuntimeError(
+                f"repetition {repetition} exited with code {process.exitcode}"
+            )
 
 
 if __name__ == "__main__":

@@ -1,19 +1,37 @@
 # Distributed scan planning on Ray
 
-On one physical host, grouping 64 small fragments into eight worker-planned tasks
-lowered p95 latency in all 12 workloads with that layout. Splitting two large
-fragments into eight tasks raised p95 in all 12. Each of the four alternatives
-exceeded the proposed 5% p95 regression limit somewhere in this run. The thresholds are
-still under discussion. [Threshold proposal](https://github.com/lance-format/lance/issues/11499#issuecomment-7263823485)
+This **single-host pilot** measured the cost of grouping Ray tasks, filtering
+slices by row address and preparing Python row-ID allowlists. It leaves the
+choice of native planning placement open. Each case had one run of 20 queries,
+and the proposed thresholds were still under discussion. [Qualification protocol](../PROTOCOL.md) · [Issue discussion](https://github.com/lance-format/lance/issues/11499#issuecomment-7263823485)
 
-[Reproduce the run](../README.md#reproduce)
+## Reproduce the pilot
 
-## Planning placement and task size
+Use the [pilot source](https://github.com/geserdugarov/lance-open-source/tree/0c05ea07bc6299df21cb825f89995112bd0ea709)
+for the original Python allowlist strategies and two-actor matrix. From
+the repository root on Linux with Rust, `uv` and `protoc` installed, run
+the following in a fresh shell. The worktree, observations and per-case
+report stay in a temporary directory.
 
-Each ratio is the strategy's end-to-end p95 divided by the per-fragment
-baseline's p95 **on the same workload**. A ratio below 1.00 is faster. Each
-layout column shows the median of 12 ratios across two predicates, three
-levels of BTree coverage and one or two concurrent queries.
+```sh
+pilot=$(mktemp -d)
+git worktree add --detach "$pilot/source" 0c05ea07bc6299df21cb825f89995112bd0ea709
+cd "$pilot/source/python"
+MATURIN_PEP517_ARGS='--profile release-with-debug' \
+    make install UV_SYNC='uv sync --locked --python 3.12 --group distributed-scan --reinstall-package pylance'
+export LANCE_CPU_THREADS=2 LANCE_IO_THREADS=2 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
+uv run --no-sync python -m ci_benchmarks.distributed_scan.ray_benchmark \
+    --data-dir "$pilot/fixtures" --campaign matrix --output "$pilot/matrix.json.gz"
+uv run --no-sync python -m ci_benchmarks.distributed_scan.report \
+    "$pilot/matrix.json.gz" > "$pilot/cases.csv"
+```
+
+## Observations
+
+Each ratio divides the strategy's p95 by the per-fragment baseline's p95
+on the same workload. The layout columns give the median across 12 workloads
+each, covering two predicates, three levels of BTree coverage and one or two
+concurrent queries. The separate pruning control is excluded.
 
 | Strategy | 64 small fragments | 2 large fragments | Worst ratio | Workloads over 1.05 |
 | --- | ---: | ---: | ---: | ---: |
@@ -22,21 +40,24 @@ levels of BTree coverage and one or two concurrent queries.
 | Driver-prepared, per fragment | 0.86 | 1.34 | 1.73 | 10 / 24 |
 | Driver-prepared, sized | 0.33 | 1.82 | 3.06 | 10 / 24 |
 
-- **Task size.** With a complete BTree and one selective query, both layouts
-  returned 247 rows. On 64 fragments, grouping cut p95 from 91.11 to 14.80 ms
-  and worker index searches from 64 to eight. On two fragments, slicing raised
-  p95 from 4.02 to 16.72 ms and worker searches from two to eight.
-- **Cost of preparing rows.** On 64 fully indexed fragments, the broad query
-  returned 235,851 rows. Preparing per-fragment selections replaced 64 worker
-  searches with one driver search. P95 fell from 161.52 to 141.56 ms, while
-  median first-batch latency rose from 4.39 to 32.33 ms, driver CPU from
-  71.55 to 99.93 ms per query, and serialized assignments from 9.0 to 471.0 KiB.
-  This implementation materializes matching IDs on the driver and sends Roaring
-  allowlists. A native prepared-plan codec would need its own measurement.
-- **Fragment pruning.** The repeating key predicates retained every fragment.
-  In a separate control, a ZoneMap on sequential IDs let the driver dispatch
-  two of 64 fragments. Both paths returned the same 8,192 IDs. P95 fell from
-  45.76 to 3.62 ms and driver CPU from 21.20 to 1.92 ms per query.
+- With a complete BTree and one selective query, grouping 64 fragments into
+  eight tasks reduced worker searches from 64 to eight and the observed p95
+  from 91.11 to 14.80 ms. On two large fragments and two actors, eight tasks
+  expressed as `_rowaddr` filters raised searches from two to eight and p95
+  from 4.02 to 16.72 ms. These timings include repeated fragment reads.
+- For the broad fully indexed query on 64 fragments, preparing 235,851 logical
+  row IDs in Python increased median first-batch time from 4.39 to 32.33 ms.
+  This includes driver filtering, Python list conversion and Roaring encoding.
+  With partial or absent BTree coverage, the driver also read uncovered data.
+- The repeating key predicates retained every fragment. A separate ZoneMap
+  control retained two of 64 fragments and returned the same 8,192 IDs. The
+  observed p95s were 45.76 and 3.62 ms.
+- The two per-fragment worker strategies sent identical tasks in the 24 key
+  workloads. One strategy also called driver-side pruning. Their p95 ratios
+  ranged from 0.943 to 1.098. That spread and the single repetition leave
+  differences around the proposed 5% threshold unresolved. Absolute RSS also
+  varied with run order. The pilot did not measure starting RSS for each
+  wave, so peak growth cannot be calculated.
 
 ## Run conditions
 
@@ -47,10 +68,10 @@ with the performance CPU governor. Its CPU was idle immediately before launch.
 The driver and each actor had two Lance CPU and two I/O threads.
 `LANCE_PARALLEL_TAIL_READ` and `LANCE_FILE_SINGLE_GET_RANGE` used their defaults.
 The run used CPython 3.12.3, PyArrow 25.0.1 and a clean source build of Lance
-16.0.0-beta.11 in the `release-with-debug` profile. The native extension's
-SHA-256 was
+16.0.0-beta.11 in the `release-with-debug` profile. Commit `0c05ea07b`
+has the same source tree as the measured revision `d87d9a741`. The native
+extension's SHA-256 was
 `3aff32b4961c6d3c7c6194549ecf5de3112fc8b28266c89add47b4c41f9794d4`.
-[Measured revision d87d9a741](https://github.com/geserdugarov/lance-open-source/commit/d87d9a7413bf06e2b80f2e2541fa976ffd51450a)
 
 An untimed query in each of the 122 cases matched the exact schema and unordered
 row multiset of an unsplit scan. Each case then ran one warm-up wave and 20
@@ -60,7 +81,7 @@ The full matrix command took 152.63 s, including 3.21 s for Ray and actor
 startup outside the per-query timing window. The measurements
 cover warm local storage and single-host Ray transport. The local report includes
 first-batch latency, CPU, peak RSS, assignment sizes, index searches, bytes
-read and task skew. [Measurement definitions](../README.md#timed-protocol)
+read and task skew. [Pilot measurement definitions](https://github.com/geserdugarov/lance-open-source/blob/0c05ea07bc6299df21cb825f89995112bd0ea709/python/python/ci_benchmarks/distributed_scan/README.md#timed-protocol)
 
 ## Cross-node correctness
 

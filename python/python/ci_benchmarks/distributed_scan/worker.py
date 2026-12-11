@@ -40,7 +40,9 @@ import lance
 import pyarrow as pa
 
 from ci_benchmarks.distributed_scan import resources
-from ci_benchmarks.distributed_scan.environment import lance_settings
+from ci_benchmarks.distributed_scan.environment import import_paths, lance_settings
+from ci_benchmarks.distributed_scan.planning import open_task_reader
+from ci_benchmarks.distributed_scan.resources import io_record
 
 # Length prefix of every message on a result pipe.
 FRAME_HEADER = struct.Struct("!Q")
@@ -70,11 +72,6 @@ def _scan_stats(stats) -> Dict[str, Any]:
         "all_counts": dict(stats.all_counts),
         "all_times_ns": dict(stats.all_times),
     }
-
-
-def io_record(stats) -> Dict[str, int]:
-    """Object-store read operations and bytes."""
-    return {"read_iops": stats.read_iops, "read_bytes": stats.read_bytes}
 
 
 class _Worker:
@@ -158,6 +155,7 @@ class _Worker:
                 {
                     "pid": os.getpid(),
                     "lance_version": lance.__version__,
+                    "imports": import_paths(),
                     "env": lance_settings(),
                 },
             )
@@ -307,13 +305,7 @@ class _Worker:
         # Lance reports the statistics once, when the scan reaches its end and
         # before the reader does, so a scan that is closed early has none.
         scan_stats = []
-        reader = dataset.scanner(
-            columns=task["columns"],
-            filter=task["filter"],
-            fragments=fragments,
-            batch_size=task["batch_size"],
-            scan_stats_callback=scan_stats.append,
-        ).to_reader()
+        reader = open_task_reader(dataset, task, scan_stats.append, fragments)
         observation["reader_open_s"] = time.monotonic() - reader_started
 
         status = "completed"

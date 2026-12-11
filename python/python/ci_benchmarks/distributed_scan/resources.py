@@ -91,3 +91,8 @@ def phase_delta(start: Dict[str, Any], end: Dict[str, Any]) -> Dict[str, Any]:
         "rss_bytes_start": start["rss_bytes"],
         "rss_bytes_end": end["rss_bytes"],
     }
+
+
+def io_record(stats) -> Dict[str, int]:
+    """Object-store read operations and bytes."""
+    return {"read_iops": stats.read_iops, "read_bytes": stats.read_bytes}

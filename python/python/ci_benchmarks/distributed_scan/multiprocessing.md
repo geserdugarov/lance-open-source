@@ -1,8 +1,8 @@
 # Local multiprocessing runner
 
-This runner measures the per-fragment baseline using Python processes and
-local IPC. The [Ray campaign](README.md) uses the same deterministic fixtures
-and unsplit-scan verifier.
+This runner measures planning placement using spawned Python processes and
+local IPC. It shares the task planner, task reader, deterministic fixtures
+and unsplit-scan verifier with the Ray campaign. [Strategies and build setup](README.md)
 
 ```
 ci_benchmarks/distributed_scan/
@@ -10,6 +10,7 @@ ci_benchmarks/distributed_scan/
 ├── config.py             # Validated FixtureSpec, QuerySpec, PoolConfig, RunConfig
 ├── fixtures.py           # Deterministic generation, reuse and validation of fixtures
 ├── harness.py            # Worker pool, coordinator, verification and summaries
+├── planning.py           # Shared task planner and reader selection
 ├── worker.py             # Worker process: reopen the snapshot, scan, stream batches
 ├── resources.py          # CPU time and peak resident memory of a process
 ├── environment.py        # Build identity and hardware recorded with the results
@@ -18,15 +19,13 @@ ci_benchmarks/distributed_scan/
 
 ## Arms
 
-The local runner implements the per-fragment baseline of
-[lance#11499](https://github.com/lance-format/lance/issues/11499):
-
-| Arm | Coordinator work | Task shape | Worker work |
-| --- | --- | --- | --- |
-| `fragment` | Open the pinned snapshot, enumerate its fragments | One task per fragment, placed round-robin | Reopen the snapshot; `dataset.scanner(fragments=[...])` with the query's projection and filter |
-
-No pass/fail threshold is applied. Thresholds stay proposed until they are
-agreed for timed qualification; see [the protocol template](PROTOCOL_TEMPLATE.md).
+Select `baseline`, `worker-fragment`, `worker-sized`, `prepared-fragment` or
+`prepared-sized` with `--arm`. The default is `baseline`. The original
+`fragment` spelling remains available for existing commands and case IDs.
+Use `--target-rows` to cap the physical rows of a sized task. Prepared
+tasks require the candidate's adapter, and sized tasks a build with
+`LanceScanner.plan_splits`.
+[Placement and worker behavior](README.md#strategies) · [Proposed qualification protocol](PROTOCOL.md)
 
 ```
 coordinator (the invoking process)
@@ -50,19 +49,12 @@ one.
 
 ## Running
 
-Set up the environment once per checkout, as described in
-[python/AGENTS.md](../../../AGENTS.md):
+Expose the benchmark package and run from the target build's `python/` as
+described in the [two-checkout setup](README.md#reproduce). The following
+command verifies one case against an unsplit native scan and writes raw results.
 
 ```shell
-cd python
-make install
-```
-
-Run from `python/`. The smallest useful check runs one case, verifies it
-against an unsplit native scan and writes raw results:
-
-```shell
-uv run python -m ci_benchmarks.distributed_scan \
+uv run --no-sync python -m ci_benchmarks.distributed_scan \
     --rows 100000 --layout skewed --index-coverage partial --deletions sparse \
     --scan selective --projection narrow --queries 3 --verify \
     --output /tmp/dscan-smoke.json
@@ -73,7 +65,7 @@ A fixture, query, pool or run flag is named after the `FixtureSpec`,
 The fixture and query matrix is the product of every comma-separated list:
 
 ```shell
-uv run python -m ci_benchmarks.distributed_scan \
+uv run --no-sync python -m ci_benchmarks.distributed_scan \
     --rows 1000000 --layout tiny,large,skewed \
     --index-coverage complete,partial,absent --deletions none,sparse \
     --scan full,selective,broad --projection narrow,variable_width \
@@ -89,7 +81,7 @@ Vary resources independently; each combination of `--workers`,
 own worker pool, and `default` keeps Lance's choice:
 
 ```shell
-uv run python -m ci_benchmarks.distributed_scan \
+uv run --no-sync python -m ci_benchmarks.distributed_scan \
     --layout skewed --index-coverage complete --scan selective,broad \
     --workers 1,2,4 --local-concurrency 1,4 \
     --lance-cpu-threads 2,default --lance-io-threads 8 \
@@ -100,7 +92,7 @@ uv run python -m ci_benchmarks.distributed_scan \
 Measure an early close:
 
 ```shell
-uv run python -m ci_benchmarks.distributed_scan \
+uv run --no-sync python -m ci_benchmarks.distributed_scan \
     --layout large --index-coverage absent --scan full \
     --batch-size 1024 --close-after-batches 1 --output dscan-close.json
 ```
@@ -157,6 +149,7 @@ has the same values under every layout:
 | `fragments` | `>= 1`, or `None` | Overrides the layout's fragment count |
 | `index_coverage` | `complete`, `partial`, `absent` | BTree index `key_idx` on `key`. `partial` indexes the first half of the fragments, rounded up, and appends the rest afterwards |
 | `deletions` | `none`, `sparse` | `sparse` deletes `id % 101 == 3` (about 1%) after indexing |
+| `id_zonemap` | `False`, `True` | Also build a ZoneMap on sequential IDs covering all live fragments. Select the same fixture as the Ray matrix with `--id-zonemap` |
 
 Lance removes a fragment once all of its rows are deleted, so a one-row
 fragment can disappear; it is listed in `removed_fragment_ids` and is not
@@ -273,7 +266,7 @@ processes (`workers`), the tasks each one runs at the same time
 (`lance_cpu_threads`, `lance_io_threads`; `None` keeps Lance's defaults), the
 messages buffered between the workers and the coordinator
 (`transport_capacity`) and `start_timeout_s`. `RunConfig` sets the `arm`
-(only `fragment` so far), the `cold` or `warm` `cache_state`,
+and `target_rows`, the `cold` or `warm` `cache_state`,
 `concurrent_queries`, measured `queries` after `warmup_queries`,
 `close_after_batches` for early close, `verify` against an unsplit scan, and
 `idle_timeout_s`.
@@ -304,7 +297,8 @@ the listed strings. A `cold` cache state drops the page cache with
 ## Results
 
 The output JSON has `build` (Lance version, native artifact path, size and
-SHA-256, source revision and dirty state, PyArrow/NumPy/Python versions),
+SHA-256, source revision and dirty state, harness path and revision,
+PyArrow/NumPy/Python versions),
 `hardware`, `argv`, the coordinator's Lance read settings, and one entry per
 case with its `fixture`, `query`, `pool` and `run` configuration, the workers'
 Lance read settings, `resources`, `summary`, and the raw `queries` and `tasks`
@@ -444,10 +438,8 @@ mean task value (1.0 is perfectly balanced).
 
 ## Other limitations
 
-* The recorded source revision is that of the Git checkout containing the
-  imported `lance` package. It identifies the build only for an in-place build
-  (`make install`, `maturin develop`); a wheel installed into an environment
-  inside a checkout reports that checkout's revision.
+* Source revisions identify tracked, in-place packages. For a wheel the Lance
+  source revision is unknown and the extension hash identifies the binary.
 * `--verify` holds the complete distributed and native results in memory and
   sorts both, so verify at a row count that fits.
 * The harness targets Linux. Timing, CPU and RSS use POSIX facilities
@@ -476,8 +468,10 @@ mean task value (1.0 is perfectly balanced).
 
 ## Tests
 
-Run from `python/` after `make install`:
+From the target build's `python/`, use the benchmark checkout and import
+directory from the reproduction instructions. [Cross-build test setup](README.md#verify-the-build-under-test)
 
 ```shell
-uv run pytest python/tests/test_distributed_scan_benchmark.py
+uv run --no-sync python -m pytest --import-mode=importlib \
+    "$bench_checkout/python/python/tests/test_distributed_scan_benchmark.py"
 ```

@@ -79,6 +79,11 @@ def _parser() -> argparse.ArgumentParser:
     fixture.add_argument("--layout", type=names, default=list(LAYOUTS))
     fixture.add_argument("--index-coverage", type=names, default=list(INDEX_COVERAGES))
     fixture.add_argument("--deletions", type=names, default=["none"])
+    fixture.add_argument(
+        "--id-zonemap",
+        action="store_true",
+        help="use the matrix fixture with a ZoneMap on id",
+    )
     query = parser.add_argument_group("query")
     query.add_argument("--scan", type=names, default=["full", "selective", "broad"])
     query.add_argument("--projection", type=names, default=["narrow"])
@@ -100,7 +105,8 @@ def _parser() -> argparse.ArgumentParser:
     )
     pool.add_argument("--transport-capacity", type=int, default=16)
     run = parser.add_argument_group("run")
-    run.add_argument("--arm", type=names, default=list(ARMS))
+    run.add_argument("--arm", type=names, default=["baseline"])
+    run.add_argument("--target-rows", type=int, default=32768)
     run.add_argument("--cache-state", type=names, default=["warm"])
     run.add_argument("--concurrent-queries", type=ints, default=[1])
     run.add_argument("--queries", type=int, default=10)
@@ -136,9 +142,12 @@ def _case_id(
     io_threads = pool.lance_io_threads or "default"
     return "/".join(
         [
-            run.arm,
+            f"{run.arm}-{run.target_rows}rows"
+            if run.arm.endswith("-sized")
+            else run.arm,
             f"{fixture.layout}{fixture.fragment_count}",
-            f"index-{fixture.index_coverage}",
+            f"index-{fixture.index_coverage}"
+            + ("-id-zonemap" if fixture.id_zonemap else ""),
             f"deletions-{fixture.deletions}",
             query.scan,
             query.projection,
@@ -161,7 +170,14 @@ def main(argv: Optional[List[str]] = None) -> int:
     # fixture is written or worker is started.
     try:
         fixture_specs = [
-            FixtureSpec(args.rows, layout, coverage, deletions, args.fragments)
+            FixtureSpec(
+                args.rows,
+                layout,
+                coverage,
+                deletions,
+                args.fragments,
+                id_zonemap=args.id_zonemap,
+            )
             for layout, coverage, deletions in itertools.product(
                 args.layout, args.index_coverage, args.deletions
             )
@@ -190,6 +206,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         run_configs = [
             RunConfig(
                 arm=arm,
+                target_rows=args.target_rows,
                 cache_state=cache_state,
                 concurrent_queries=concurrent,
                 queries=args.queries,
