@@ -51,6 +51,7 @@ FIXTURE_REVISION = 5
 # fixture comes from the recorded file fingerprints.
 DATA_STORAGE_VERSION = "2.2"
 INDEX_NAME = "key_idx"
+ZONEMAP_NAME = "id_zonemap"
 # Dataset config entries recording the SHA-256 of the files as generated, and
 # the version of the commit that records them, which is the pinned snapshot.
 DATA_FINGERPRINT_KEY = "dscan.data_sha256"
@@ -156,9 +157,10 @@ def _deleted_in_range(spec: FixtureSpec, start: int, end: int) -> int:
 
 
 def fixture_name(spec: FixtureSpec) -> str:
+    suffix = "_id_zonemap" if spec.id_zonemap else ""
     return (
         f"dscan_r{FIXTURE_REVISION}_{spec.rows}rows_{spec.layout}"
-        f"{spec.fragment_count}_{spec.index_coverage}_{spec.deletions}.lance"
+        f"{spec.fragment_count}_{spec.index_coverage}_{spec.deletions}{suffix}.lance"
     )
 
 
@@ -279,6 +281,8 @@ def _write_fixture(path: Path, spec: FixtureSpec) -> None:
         ds.create_scalar_index("key", "BTREE", name=INDEX_NAME)
     if spec.deletions == "sparse":
         ds.delete(DELETE_PREDICATE)
+    if spec.id_zonemap:
+        ds.create_scalar_index("id", "ZONEMAP", name=ZONEMAP_NAME)
     ds = lance.dataset(path)
     ds.update_config(_generation_record(ds))
 
@@ -421,17 +425,22 @@ def _inspect(ds: lance.LanceDataset, path: Path, spec: FixtureSpec) -> FixtureIn
     expected_definitions = (
         [] if spec.index_coverage == "absent" else [(INDEX_NAME, "BTree", ("key",))]
     )
+    if spec.id_zonemap:
+        expected_definitions.append((ZONEMAP_NAME, "ZoneMap", ("id",)))
     # A removed fragment stays in the index's fragment bitmap, so coverage is
     # compared over the fragments that remain.
-    indexed = sorted(
-        {
-            fragment_id
-            for index in indices
-            for segment in index.segments
-            for fragment_id in segment.fragment_ids
-        }
-        & set(fragment_ids)
-    )
+    coverage = {
+        index.name: sorted(
+            {
+                fragment_id
+                for segment in index.segments
+                for fragment_id in segment.fragment_ids
+            }
+            & set(fragment_ids)
+        )
+        for index in indices
+    }
+    indexed = coverage.get(INDEX_NAME, [])
     expected_indexed = [i for i in sorted(expected) if i < _indexed_prefix(spec)]
     problems = []
     # A cold run drops the page cache of the files it finds by walking the
@@ -456,8 +465,10 @@ def _inspect(ds: lance.LanceDataset, path: Path, spec: FixtureSpec) -> FixtureIn
             f"{len(links)} symbolic links inside the fixture directory, "
             f"starting with {links[:3]}"
         )
-    if definitions != expected_definitions:
+    if definitions != sorted(expected_definitions):
         problems.append(f"indices {definitions} != expected {expected_definitions}")
+    if spec.id_zonemap and coverage.get(ZONEMAP_NAME) != fragment_ids:
+        problems.append(f"{ZONEMAP_NAME} must cover all live fragments {fragment_ids}")
     # Metadata travels with the schema of every scanned batch, so it is part of
     # the workload even though no data file changes.
     if not ds.schema.equals(SCHEMA, check_metadata=True):

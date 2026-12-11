@@ -1,86 +1,156 @@
-# Distributed scan planning on Ray
+# Distributed scan planning
 
-Where should a distributed engine evaluate a scalar predicate, and how much
-does fragment size change the answer? This benchmark executes five strategies
-with the same Lance snapshot, projection, workers and result transport. It
-provides measurements for the portable scan task proposal. [Lance issue #11499](https://github.com/lance-format/lance/issues/11499)
+This benchmark compares where Lance evaluates a scalar index and where workers
+apply the remaining predicate. The qualifying campaign is awaiting agreement on
+the workload matrix and thresholds. The archived pilot measured a Python
+allowlist implementation on one host. [Issue #11499](https://github.com/lance-format/lance/issues/11499) · [Proposed protocol](PROTOCOL.md) · [Pilot results and raw data](results/README.md)
 
-[Read the single-host results](results/README.md) · [Per-case CSV](results/summary.csv) · [Raw JSON (gzip)](results/ray-matrix.json.gz)
-
-[Cross-node correctness check and comparison protocol](cluster.md)
+The cross-node checks exercised the pilot implementation. The placement
+protocol can also be run with a candidate build on each host. [Cross-node checks and protocol](cluster.md)
 
 ## Reproduce
 
-From a Linux checkout of this branch, install the repository's Rust
-toolchain, `uv` (tested with 0.13.13) and `protoc`, then run the following
-from the repository root.
-Ray is pinned in the optional `distributed-scan` dependency group. [Python setup](../../../AGENTS.md)
+Keep one checkout of this benchmark and a separate checkout for each Lance
+build under test. From the benchmark checkout, create an import directory
+containing only its `ci_benchmarks` package. This lets Python load the harness
+from here and `lance` from the environment in the checkout under test,
+`lance_checkout` below.
 
 ```sh
-cd python
-MATURIN_PEP517_ARGS='--profile release-with-debug' \
-    make install UV_SYNC='uv sync --locked --python 3.12 --group distributed-scan --reinstall-package pylance'
+bench_checkout=$(git rev-parse --show-toplevel)
+bench_imports=$(mktemp -d)
+ln -s "$bench_checkout/python/python/ci_benchmarks" "$bench_imports/ci_benchmarks"
+export PYTHONPATH="$bench_imports"
 export LANCE_CPU_THREADS=2 LANCE_IO_THREADS=2 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
-uv run --no-sync python -m ci_benchmarks.distributed_scan.ray_benchmark \
-    --campaign matrix --output /tmp/dscan.json.gz
-uv run --no-sync python -m ci_benchmarks.distributed_scan.report /tmp/dscan.json.gz > /tmp/dscan.csv
+fixture_root="$HOME/dscan-fixtures"
+cd "$lance_checkout/python"
+uv run --no-sync python -m ci_benchmarks.distributed_scan \
+    --data-dir "$fixture_root" --rows 4096 --layout large --index-coverage partial --scan selective \
+    --arm baseline,worker-fragment --workers 2 --queries 1 --verify --output /tmp/dscan-local.json
 ```
 
-For a two-actor smoke run, replace `--campaign matrix` with `--campaign smoke`.
-The smoke run checks all five strategies with a partially indexed fixture, one
-and two simultaneous queries, and a separate fragment-pruning control. The
-runner also opens and closes a query after its first batch. All fixtures are
-generated locally under `~/dscan-fixtures`. Use `--data-dir` to change this path.
-The [local multiprocessing runner](multiprocessing.md) documents fixture
-generation, fingerprints and additional cache and transport controls.
+Use an existing build or run `make install` in the target checkout's `python/`
+first. Run the same command in another build's environment with the same
+import directory and fixtures for an A/B comparison. Use separate output
+paths. The JSON records the harness path and revision, the imported Lance
+package path and revision, and the SHA-256 of the loaded native extension.
+On a build with `LanceScanner.plan_splits`, add `worker-sized` and
+`--target-rows 1024` to compare sized tasks.
+[Python setup](../../../AGENTS.md) · [Standalone runner and fixtures](multiprocessing.md)
+
+To run the same strategies on Ray with Python 3.11–3.14, supply its pinned
+dependency for the invocation. The smoke campaign also verifies a query that prunes to two
+fragments across the BTree coverage boundary and checks early close.
+
+```sh
+uv run --no-sync --with 'ray==2.61.0' python -m ci_benchmarks.distributed_scan.ray_benchmark \
+    --data-dir "$fixture_root" --campaign smoke --arms baseline worker-fragment --output /tmp/dscan-ray.json.gz
+uv run --no-sync python -m ci_benchmarks.distributed_scan.report /tmp/dscan-ray.json.gz
+```
+
+### Measuring a native candidate
+
+The prepared strategies use a Python adapter supplied by the Lance build
+under test. The experimental implementation on `perf/u0-native-11499`
+exposes the Rust filtered-read planner and V2 protobuf codec through a Cargo
+feature. Build it in its own checkout, `candidate_checkout` below, with the
+same profile used for the baseline.
+
+```sh
+cd "$candidate_checkout/python"
+MATURIN_PEP517_ARGS='--profile release-with-debug --features distributed-scan-bench' \
+    make install UV_SYNC='uv sync --locked --python 3.12 --reinstall-package pylance'
+uv run --no-sync python -m ci_benchmarks.distributed_scan \
+    --data-dir "$fixture_root" --rows 4096 --layout large --index-coverage partial --scan selective \
+    --arm baseline,worker-fragment,worker-sized,prepared-fragment,prepared-sized \
+    --target-rows 1024 --workers 2 --queries 1 --verify --output /tmp/dscan-native.json
+uv run --no-sync --with 'ray==2.61.0' python -m ci_benchmarks.distributed_scan.ray_benchmark \
+    --data-dir "$fixture_root" --campaign smoke --output /tmp/dscan-native-ray.json.gz
+```
+
+The default adapter module is `lance._distributed_scan_bench`. Set
+`DSCAN_PLANNING_ADAPTER` to measure a different implementation of the same
+interface. Its `prepare(scanner, scopes)` receives a Lance scanner and task
+scopes (fragment IDs and, for a sized task, the
+`(fragment_id, row_offset, row_count)` slices of its split). It returns one
+opaque byte string per scope, the number of driver index searches, the number
+of fragments with residual filters, and the total encoded selection bytes.
+`read_prepared(dataset, plan, columns, batch_size, callback)` returns an
+Arrow batch reader. Both transports use this interface. The baseline and
+worker strategies work through the ordinary dataset scanner.
+
+### Verify the build under test
+
+Run the test file from the benchmark checkout with the target build's
+interpreter. The suite checks snapshot pinning, worker-side residual filters,
+physical slice bounds, and paired reports from independent Ray processes.
+
+```sh
+uv run --no-sync --with 'ray==2.61.0' python -m pytest -q --import-mode=importlib \
+    "$bench_checkout/python/python/tests/test_distributed_scan_benchmark.py"
+```
+
+On Lance `0be7b72ad` (16.0.0-beta.14), the harness verified both transports
+against a stock build and the same revision with the native adapter from
+`perf/u0-native-11499` applied, both in the `ci` profile. The stock
+extension's SHA-256 was
+`02006883fa3d2b26bc33cd82f400bcffd495859debbfbfbe90c6409d4b674443`.
+Both Ray runs used the same snapshot and file fingerprints.
+On the 16,777,216-row stress fixture, all five strategies matched the native
+scan's 15,888 rows. A wave of 32 simultaneous `prepared-sized` queries on
+eight actors also matched its schema and unordered rows for every query.
 
 ## Strategies
 
-| Name | Driver | Worker |
+| Strategy | Driver | Worker |
 | --- | --- | --- |
-| `baseline` | Enumerate all live fragment IDs | Reopen the pinned dataset and run a filtered scanner per fragment |
-| `worker-fragment` | Call `fragment_ids(filter=...)` and dispatch each candidate | Same scanner as baseline |
-| `worker-sized` | Group candidate fragments or slice an oversized fragment by physical row count | Run one filtered scanner per group or slice |
-| `prepared-fragment` | Scan matching row IDs and physical addresses once and encode a Roaring allowlist per candidate fragment | Project selected rows using the scanner's allowlist |
-| `prepared-sized` | Prepare the same selection for the same scopes as `worker-sized` | Project selected rows using the scanner's allowlist |
+| `baseline` and `baseline-repeat` | Enumerate all live fragments through the same code path in two independent cases | Open the pinned snapshot and run one filtered scanner per fragment |
+| `worker-fragment` | Prune by metadata and dispatch each candidate | Run the same filtered scanner |
+| `worker-sized` | Divide the scan into row-capped splits with the scanner's `plan_splits` | Run the same filtered scanner on the split's fragment slices |
+| `prepared-fragment` | Evaluate the native index plan once, then serialize each candidate's physical selection and residual filter | Decode the task and read its selected rows, evaluating the residual on uncovered rows |
+| `prepared-sized` | Intersect the same native plan with each of those splits | Execute the scoped plan and project the requested columns |
 
-Sizing targets 32,768 physical rows. A worker expresses a slice with a
-half-open `_rowaddr` predicate. Preparation materializes the matching IDs
-on the driver, partitions them by physical address and includes the encoded
-selection in each task. These are benchmark implementations on existing
-scanner interfaces. A native split operator, a compressed index-result codec
-or a preparation budget could change their costs.
+The strategies share the same early-materialization setting and batch size.
+The Ray campaign uses round-robin assignment and one outstanding Arrow batch
+request per actor and query. Each prepared task carries a snapshot-bound filtered-read
+protobuf. An explicit empty selection produces an empty stream. Early
+materialization keeps the benchmark's top-level projections inside the read.
 
 ## Timed protocol
 
-- **Data.** Each fixture has 262,144 rows in 64 small or two large fragments.
-  The nullable `key` column has complete, partial or absent BTree coverage.
-  About 1% of the rows are deleted. Queries select `key = 17` or `key >= 50`
-  and project `id, key, payload`, including a variable-width string.
-- **Pruning control.** A separate copy of the 64-fragment fixture has a
-  ZoneMap on sequential `id` and no deletions. The query projects `id` for
-  `8192 <= id < 16384`. Candidate pruning must retain fragments 2 and 3,
-  and both strategies must return the same 8,192 IDs.
-- **Placement.** One local Ray driver and two single-CPU actors share the
-  filesystem. Tasks go round-robin. The driver pulls one Arrow batch at a
-  time per query and actor. Batch size is 8,192 rows. A barrier starts the
-  two queries in each concurrent wave together.
-- **Cache and order.** Each case starts with fresh Lance sessions. An untimed
-  query checks the exact schema and unordered row multiset against an unsplit
-  scan. One warm-up wave precedes 20 timed queries. The OS page cache is warm.
-  A fixed seed shuffles strategies within each workload.
-- **Timing.** Wall time covers the pinned open, planning, serialization, Ray
-  dispatch, worker open and scan, batch delivery and the end-of-stream reply.
-  First-batch latency is measured on the driver. Ray startup and verification
-  are outside the timed interval. The raw file includes each query and task's
-  active scanner time. Task skew is the longest active time divided by the mean
-  within each query. Payload bytes count serialized assignments.
-- **Resources.** Driver CPU is total process CPU per wave divided across its
-  queries. Peak RSS is absolute process memory with the Linux high-water mark
-  reset before each wave on the driver and each measured case on the actors.
-  Store counters cover the whole measured case. Index searches count actual
-  scalar index evaluations, including cached searches.
-- **Interpretation.** The issue discussion proposed a maximum 5% p95 regression
-  in every workload and at least a 20% selective-workload improvement in driver
-  CPU, RSS or first-batch latency. These are discussion thresholds. This campaign
-  is exploratory and single-host. [Threshold proposal](https://github.com/lance-format/lance/issues/11499#issuecomment-7263823485)
+| Campaign | Fixture and queries | Actors | Concurrent queries | Sessions | Queries per case × independent runs |
+| --- | --- | ---: | --- | --- | --- |
+| `smoke` | 4,096 rows, partial coverage and pruning control | 2 | 1, 2 | warm | 2 × 1 |
+| `matrix` | 262,144 rows in 64 small, two large, or 16 skewed fragments. Selective and broad filters, complete/partial/absent coverage, and a prunable query | 4 | 1, 4 | warm | 96 × 5 |
+| `stress` | 16,777,216 rows in 256 fragments, complete BTree coverage, selective filter | 8 | 1, 8, 32 | warm, fresh | 96 × 5 |
+
+A skewed fixture puts half its rows in one fragment. The sizing targets are 512,
+32,768 and 262,144 physical rows for smoke, matrix and stress, respectively.
+The fixtures have sparse deletions. Every matrix layout and BTree coverage
+includes a query that prunes by a ZoneMap on sequential IDs and applies a
+broad key predicate. It retains two adjacent fragments in the small and
+skewed layouts, crossing the boundary of a partial BTree. In the two-fragment
+layout it retains the second fragment. The driver checks the exact candidate IDs.
+
+Each independent run starts a new driver process, a new local Ray instance,
+and new actors. Arm order is shuffled within each workload with a recorded
+seed. A reference scan and a distributed verification query run outside the
+timed interval. Warm cases share sessions after a warm-up wave. Fresh cases
+replace driver and worker sessions before each measured wave, including after
+verification. Queries in one wave share the new sessions. The driver opens a
+pinned handle for I/O counters before the wave. These runs use the warm OS
+page cache. The standalone runner also offers local page-cache eviction.
+[Standalone cache controls](multiprocessing.md#cache-control-and-its-limitations)
+
+Query latency includes pinned open through end-of-stream. First-batch time is
+measured at the driver. Per-wave metrics include driver CPU, starting and peak
+RSS, elapsed wall time and actor CPU. The CSV reports absolute driver peak
+RSS and maximum same-wave peak growth when phase-local peaks are available.
+CPU seconds divided by wave wall time gives average busy cores for the driver
+and for all actors combined. Index searches, residual fragment count, physical
+rows scanned, storage bytes and serialized task sizes help identify where the
+work occurred. The driver search count covers scalar index evaluation during
+query preparation. The residual count covers fragments with predicates in
+the prepared plan. Candidate fragment counts measure metadata pruning.
+Use the paired report for the spread of within-run ratios.
+[Calibration, commands and decision rule](PROTOCOL.md)

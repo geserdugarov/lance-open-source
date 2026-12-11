@@ -5,11 +5,11 @@
 
 from __future__ import annotations
 
+import os
 import pickle
-from dataclasses import dataclass
+from importlib import import_module
 
-import numpy as np
-from lance._dataset.scanner import serialize_row_addrs
+import lance
 
 ARMS = (
     "baseline",
@@ -18,115 +18,116 @@ ARMS = (
     "prepared-fragment",
     "prepared-sized",
 )
+DEFAULT_ADAPTER = "lance._distributed_scan_bench"
 
 
-@dataclass(frozen=True)
-class Scope:
-    fragments: tuple[int, ...]
-    # An oversized fragment can occupy multiple disjoint half-open address ranges.
-    address_range: tuple[int, int] | None = None
+def native_benchmark():
+    """Load operations from the installed candidate only when an arm needs them."""
+    name = os.environ.get("DSCAN_PLANNING_ADAPTER", DEFAULT_ADAPTER)
+    try:
+        adapter = import_module(name)
+    except ImportError as exc:
+        raise RuntimeError(
+            f"Cannot load the candidate's planning adapter {name!r}. "
+            "Use the baseline arms on a stock Lance build or install the candidate "
+            "in the environment under measurement."
+        ) from exc
+    for operation in ("prepare", "read_prepared"):
+        if not callable(getattr(adapter, operation, None)):
+            raise RuntimeError(
+                f"Planning adapter {name!r} does not provide {operation} on this build"
+            )
+    return adapter
 
 
-def task_scopes(dataset, candidates, target_rows):
-    if target_rows is None:
-        return [Scope((fid,)) for fid in candidates]
-    if target_rows < 1:
-        raise ValueError(f"target_rows must be positive, got {target_rows}")
-
-    scopes = []
-    group = []
-    rows = 0
-    for fid in candidates:
-        size = dataset.get_fragment(fid).physical_rows
-        if group and rows + size > target_rows:
-            scopes.append(Scope(tuple(group)))
-            group, rows = [], 0
-        if size > target_rows:
-            base = fid << 32
-            for offset in range(0, size, target_rows):
-                stop = min(offset + target_rows, size)
-                scopes.append(Scope((fid,), (base + offset, base + stop)))
-        else:
-            group.append(fid)
-            rows += size
-    if group:
-        scopes.append(Scope(tuple(group)))
-    return scopes
-
-
-def prepare_masks(dataset, predicate, scopes, scan_stats):
-    # The scanner mask consumes logical row IDs. Physical addresses place those
-    # IDs in task scopes, including when a dataset has stable row IDs.
-    selection = dataset.scanner(
-        columns=[],
-        with_row_id=True,
-        with_row_address=True,
+def plan_assignments(dataset, arm, columns, predicate, batch_size, target_rows):
+    """Plan once per query, independently of how the runner transports the tasks."""
+    if arm not in ARMS:
+        raise ValueError(f"unknown benchmark arm {arm!r}")
+    options = dict(
+        columns=columns,
         filter=predicate,
-        scan_stats_callback=scan_stats.append,
-    ).to_table()
-    addresses = selection["_rowaddr"].to_numpy()
-    row_ids = selection["_rowid"].to_numpy()
-    if np.any(addresses[1:] < addresses[:-1]):
-        order = np.argsort(addresses)
-        addresses, row_ids = addresses[order], row_ids[order]
-
-    masks = []
-    for scope in scopes:
-        ranges = (
-            [scope.address_range]
-            if scope.address_range is not None
-            else [(fid << 32, (fid + 1) << 32) for fid in scope.fragments]
+        batch_size=batch_size,
+        late_materialization=False,
+    )
+    # A scope is a task's fragment IDs and, for a sized task, its split as
+    # (fragment_id, row_offset, row_count) slices.
+    if arm.endswith("-sized"):
+        scanner = dataset.scanner(**options)
+        if not hasattr(scanner, "plan_splits"):
+            raise RuntimeError(
+                f"The {arm} arm needs LanceScanner.plan_splits, which this Lance "
+                "build lacks. Use the per-fragment arms."
+            )
+        scopes = [
+            (
+                list(dict.fromkeys(s.fragment_id for s in split)),
+                [(s.fragment_id, s.row_offset, s.row_count) for s in split],
+            )
+            for split in scanner.plan_splits(max_rows=target_rows)
+        ]
+        candidates = list(dict.fromkeys(fid for ids, _ in scopes for fid in ids))
+    else:
+        if arm == "baseline":
+            candidates = [fragment.fragment_id for fragment in dataset.get_fragments()]
+        else:
+            candidates = list(dataset.fragment_ids(filter=predicate))
+        scopes = [([fid], None) for fid in candidates]
+    searches = residual_fragments = selection_bytes = 0
+    if arm.startswith("prepared-") and scopes:
+        scanner = dataset.scanner(
+            fragments=[dataset.get_fragment(fid) for fid in candidates], **options
         )
-        pieces = []
-        for begin, end in ranges:
-            left, right = addresses.searchsorted([begin, end])
-            pieces.append(row_ids[left:right])
-        masks.append(serialize_row_addrs(np.concatenate(pieces).tolist()))
-    return masks
+        plans, searches, residual_fragments, selection_bytes = (
+            native_benchmark().prepare(scanner, scopes)
+        )
+    else:
+        plans = [None] * len(scopes)
+    assignments = [
+        dict(
+            uri=dataset.uri,
+            version=dataset.version,
+            fragment_ids=fragment_ids,
+            slices=slices,
+            columns=columns,
+            filter=predicate if plan is None else None,
+            batch_size=batch_size,
+            plan=plan,
+        )
+        for (fragment_ids, slices), plan in zip(scopes, plans, strict=True)
+    ]
+    return assignments, {
+        "candidate_fragments": len(candidates),
+        "driver_index_searches": searches,
+        "residual_fragments": residual_fragments,
+        "selection_bytes": selection_bytes,
+    }
 
 
 def plan_tasks(dataset, arm, columns, predicate, batch_size, target_rows):
-    """Return serialized, snapshot-pinned scanner arguments and driver counters."""
-    if arm not in ARMS:
-        raise ValueError(f"unknown benchmark arm {arm!r}")
-    candidates = list(
-        dataset.fragment_ids(filter=None if arm == "baseline" else predicate)
+    """Serialize a query's assignments for Ray actors."""
+    tasks, stats = plan_assignments(
+        dataset, arm, columns, predicate, batch_size, target_rows
     )
-    scopes = task_scopes(
-        dataset, candidates, target_rows if arm.endswith("-sized") else None
-    )
-    stats = []
-    prepared = arm.startswith("prepared-")
-    masks = (
-        prepare_masks(dataset, predicate, scopes, stats)
-        if prepared and scopes
-        else [None] * len(scopes)
-    )
-    payloads = []
-    for scope, mask in zip(scopes, masks):
-        worker_filter = None if prepared else predicate
-        if scope.address_range is not None and not prepared:
-            begin, end = scope.address_range
-            bounds = f"_rowaddr >= {begin} AND _rowaddr < {end}"
-            worker_filter = f"({predicate}) AND {bounds}" if predicate else bounds
-        payloads.append(
-            pickle.dumps(
-                (
-                    dataset.uri,
-                    dataset.version,
-                    scope.fragments,
-                    columns,
-                    worker_filter,
-                    mask,
-                    batch_size,
-                ),
-                protocol=5,
-            )
+    return [pickle.dumps(task, protocol=5) for task in tasks], stats
+
+
+def open_task_reader(dataset, task, callback, fragments=None):
+    if task["plan"] is not None:
+        return native_benchmark().read_prepared(
+            dataset, task["plan"], task["columns"], task["batch_size"], callback
         )
-    return payloads, {
-        "candidate_fragments": len(candidates),
-        "driver_index_searches": sum(
-            s.all_counts.get("scalar_index_evaluations", 0) for s in stats
-        ),
-        "selection_bytes": sum(len(mask) for mask in masks if mask is not None),
-    }
+    if task["slices"] is not None:
+        scope = {"fragment_slices": [lance.FragmentSlice(*s) for s in task["slices"]]}
+    else:
+        if fragments is None:
+            fragments = [dataset.get_fragment(fid) for fid in task["fragment_ids"]]
+        scope = {"fragments": fragments}
+    return dataset.scanner(
+        columns=task["columns"],
+        filter=task["filter"],
+        batch_size=task["batch_size"],
+        late_materialization=False,
+        scan_stats_callback=callback,
+        **scope,
+    ).to_reader()

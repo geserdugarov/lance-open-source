@@ -5,16 +5,21 @@ first timed run. Thresholds below are **proposed**: they have no effect until
 they are agreed for timed qualification, and they must be fixed before any
 candidate arm is compared with the baseline.
 
+The [proposed #11499 campaign](PROTOCOL.md) records the current matrix, A/A
+control, independent repetitions and decision rule for agreement.
+
 ## 1. Question and scope
 
 - Question being answered:
-- Arms compared (baseline first): `fragment`, ...
+- Arms compared (baseline first): `baseline`, `baseline-repeat`, ...
 - Out of scope:
 - Owner and reviewers:
 
 ## 2. Build identity
 
 - Lance source revision and dirty state (`build.source_revision`, `build.source_dirty`):
+- Harness path, revision and dirty state (`build.harness`):
+- Candidate adapter module (`build.planning_adapter`):
 - Build profile and command (for example `uv run maturin develop --profile release-with-debug`):
 - Native artifact SHA-256 (`build.native_artifacts[].sha256`):
 - PyArrow / NumPy / Python versions:
@@ -58,11 +63,10 @@ Exact command lines:
 
 ## 6. Procedure
 
-1. Verify every case once (`--verify`) on the final build; record failures.
-2. Run the baseline arm for the whole matrix and publish raw results.
-3. Agree the thresholds in section 7 using the baseline.
-4. Run candidate arms with the identical matrix, build and hardware.
-5. Repeat each run ____ times; report the spread between repetitions.
+1. Agree on the matrix, thresholds in section 7, number of independent repetitions and treatment of A/A noise. Record the agreement link.
+2. Verify each case against an unsplit native scan using exact schema and unordered row equality.
+3. Calibrate with two identical baseline arms across independent repetitions. Record any protocol amendment with the reviewers before qualification.
+4. Run all arms using the agreed settings and publish paired ratios and their spread alongside the raw observations.
 
 ## 7. Proposed thresholds (not agreed)
 

@@ -40,10 +40,12 @@ import pyarrow as pa
 
 from ci_benchmarks.distributed_scan import resources
 from ci_benchmarks.distributed_scan.config import PoolConfig, QuerySpec, RunConfig
+from ci_benchmarks.distributed_scan.environment import import_paths
 from ci_benchmarks.distributed_scan.fixtures import FIXTURE_REVISION, FixtureInfo
+from ci_benchmarks.distributed_scan.planning import plan_assignments
+from ci_benchmarks.distributed_scan.resources import io_record
 from ci_benchmarks.distributed_scan.worker import (
     FRAME_HEADER,
-    io_record,
     worker_main,
 )
 from ci_benchmarks.utils import wipe_os_cache
@@ -179,9 +181,15 @@ class WorkerPool:
                 else:
                     os.environ[name] = value
         deadline = started + self.config.start_timeout_s
+        expected_paths = import_paths()
         while any(info is None for info in self.worker_info):
             message = self.receive(deadline, "waiting for workers to start")
             if message[0] == "ready":
+                if message[2]["imports"] != expected_paths:
+                    raise DistributedScanError(
+                        f"Worker {message[1]} loaded different packages: "
+                        f"{message[2]['imports']}, coordinator {expected_paths}"
+                    )
                 self.worker_info[message[1]] = message[2]
             else:
                 raise DistributedScanError(
@@ -319,11 +327,6 @@ class WorkerPool:
             inbound.close()
 
 
-def plan_fragment_tasks(dataset: lance.LanceDataset) -> List[List[int]]:
-    """The ``fragment`` arm: one task per fragment of the pinned snapshot."""
-    return [[fragment.fragment_id] for fragment in dataset.get_fragments()]
-
-
 def native_scan(fixture: FixtureInfo, query: QuerySpec) -> pa.Table:
     """The unsplit native scan that every arm must reproduce as a multiset."""
     dataset = lance.dataset(fixture.uri, version=fixture.version)
@@ -392,10 +395,17 @@ class Coordinator:
             session=self._session(run.cache_state),
         )
         opened_at = time.monotonic()
-        task_fragments = plan_fragment_tasks(dataset)
+        assignments, counters = plan_assignments(
+            dataset,
+            "baseline" if run.arm == "fragment" else run.arm,
+            self.query.columns,
+            self.query.filter,
+            self.query.batch_size,
+            run.target_rows,
+        )
         planned_at = time.monotonic()
         output_schema = None
-        if not task_fragments:
+        if not assignments:
             # Without tasks nothing reports a schema, so derive it here.
             output_schema = dataset.scanner(
                 columns=self.query.columns, filter=self.query.filter
@@ -413,24 +423,19 @@ class Coordinator:
             output_schema=output_schema,
         )
         payloads = []
-        for task_index, fragment_ids in enumerate(task_fragments):
+        for task_index, assignment in enumerate(assignments):
             task_id = next(self.pool.task_ids)
             task = {
+                **assignment,
                 "query_id": query_id,
                 "task_id": task_id,
-                "uri": self.fixture.uri,
-                "version": self.fixture.version,
-                "fragment_ids": fragment_ids,
-                "columns": self.query.columns,
-                "filter": self.query.filter,
-                "batch_size": self.query.batch_size,
                 "cache_state": run.cache_state,
             }
             # Static round-robin placement, as a connector assigning fragments
             # to data nodes would do.
             state.tasks[task_id] = {
                 "worker_index": task_index % len(self.pool.processes),
-                "fragment_ids": fragment_ids,
+                "fragment_ids": task["fragment_ids"],
             }
             payloads.append(pickle.dumps(task, protocol=pickle.HIGHEST_PROTOCOL))
         serialized_at = time.monotonic()
@@ -441,6 +446,7 @@ class Coordinator:
             self.pool.send(task["worker_index"], ("task", payload))
         dispatched_at = time.monotonic()
         state.observation = {
+            **counters,
             "query_id": query_id,
             "phase": phase,
             "cache_drop_s": cache_drop_s,
@@ -700,6 +706,12 @@ def summarize(
         "first_batch_s": _distribution(q["first_batch_s"] for q in queries),
         "planning_s": _distribution(q["planning_s"] for q in queries),
         "payload_bytes": _distribution(q["payload_bytes"] for q in queries),
+        "candidate_fragments": _distribution(q["candidate_fragments"] for q in queries),
+        "driver_index_searches": _distribution(
+            q["driver_index_searches"] for q in queries
+        ),
+        "residual_fragments": _distribution(q["residual_fragments"] for q in queries),
+        "selection_bytes": _distribution(q["selection_bytes"] for q in queries),
         "rows": _distribution(q["rows"] for q in queries),
         "wire_bytes": _distribution(q["wire_bytes"] for q in queries),
         "early_close_s": _distribution(q.get("early_close_s") for q in queries),
@@ -737,6 +749,7 @@ def _verify(
     """
     verify_run = RunConfig(
         arm=run.arm,
+        target_rows=run.target_rows,
         cache_state=run.cache_state,
         idle_timeout_s=run.idle_timeout_s,
     )
