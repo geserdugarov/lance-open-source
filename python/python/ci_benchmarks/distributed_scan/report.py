@@ -25,7 +25,7 @@ def summarize_case(case):
         return None if value is None else round(value * 1000, 3)
 
     def median(field):
-        return percentile([q[field] for q in queries], 0.5)
+        return percentile([q[field] for q in queries if q[field] is not None], 0.5)
 
     skew = [
         max(q["task_active_s"]) / statistics.mean(q["task_active_s"])

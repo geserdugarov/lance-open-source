@@ -19,12 +19,14 @@ ci_benchmarks/distributed_scan/
 
 ## Arms
 
-Select `baseline`, `worker-fragment`, `worker-sized`, `prepared-fragment` or
-`prepared-sized` with `--arm`. The default is `baseline`. The original
+Select `baseline`, `worker-fragment`, `worker-sized`, `prepared-fragment`,
+`prepared-sized`, `task-fragment` or `task-sized` with `--arm`. The default
+is `baseline`. The original
 `fragment` spelling remains available for existing commands and case IDs.
 Use `--target-rows` to cap the physical rows of a sized task. Prepared
-tasks require the candidate's adapter, and sized tasks a build with
-`LanceScanner.plan_splits`.
+tasks require the candidate's adapter, worker and prepared sized tasks a
+build with `LanceScanner.plan_splits`, and scan tasks a build with
+`LanceDataset._plan_scan_tasks`.
 [Placement and worker behavior](README.md#strategies) · [Proposed qualification protocol](PROTOCOL.md)
 
 ```

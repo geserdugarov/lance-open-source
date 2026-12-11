@@ -84,12 +84,11 @@ requires_plan_splits = pytest.mark.skipif(
     not HAS_PLAN_SPLITS,
     reason="LanceScanner.plan_splits required (https://github.com/lance-format/lance/pull/12372)",
 )
-AVAILABLE_ARMS = [
-    arm
-    for arm in ARMS
-    if (HAS_NATIVE_BENCH or not arm.startswith("prepared-"))
-    and (HAS_PLAN_SPLITS or not arm.endswith("-sized"))
-]
+HAS_SCAN_TASKS = hasattr(lance.LanceDataset, "_plan_scan_tasks")
+requires_scan_tasks = pytest.mark.skipif(
+    not HAS_SCAN_TASKS,
+    reason="scan task entry points required (https://github.com/lance-format/lance/issues/11499)",
+)
 ARM_PARAMS = [
     pytest.param(
         arm,
@@ -97,12 +96,19 @@ ARM_PARAMS = [
             mark
             for needed, mark in (
                 (arm.startswith("prepared-"), requires_native_bench),
-                (arm.endswith("-sized"), requires_plan_splits),
+                (arm.startswith("task-"), requires_scan_tasks),
+                (arm in ("worker-sized", "prepared-sized"), requires_plan_splits),
             )
             if needed
         ],
     )
     for arm in ARMS
+]
+# The arms whose skip conditions are all false on this build.
+AVAILABLE_ARMS = [
+    param.values[0]
+    for param in ARM_PARAMS
+    if not any(mark.args[0] for mark in param.marks)
 ]
 
 requires_process_measurement = pytest.mark.skipif(
@@ -887,10 +893,11 @@ def test_standalone_candidate_matches_native(pool, skewed_partial, arm):
     )
     assert case["verification"]["matched"]
     query = next(q for q in case["queries"] if q["phase"] == "measured")
-    assert query["candidate_fragments"] == 5
+    # A sized scan task plan does not expose its candidates.
+    assert query["candidate_fragments"] == (None if arm == "task-sized" else 5)
     # Two slices of the large fragment, its tail with the next fragment, and
     # the three other fragments.
-    assert query["tasks"] == (5 if arm == "prepared-fragment" else 6)
+    assert query["tasks"] == (5 if arm.endswith("-fragment") else 6)
     if arm.startswith("prepared"):
         assert query["driver_index_searches"] == 1
         assert query["residual_fragments"] == 2
@@ -1168,12 +1175,12 @@ def test_task_execution_pins_snapshot_and_row_domain(tmp_path, arm):
     actor = ScanActor()
     actor.reset()
     batches = []
-    worker_searches = 0
+    worker_searches = []
     for task in tasks:
         while True:
             batch, end = actor.pull(0, task)
             if end is not None:
-                worker_searches += end["index_searches"]
+                worker_searches.append(end["index_searches"])
                 break
             batches.append(batch)
             task = None
@@ -1184,11 +1191,14 @@ def test_task_execution_pins_snapshot_and_row_domain(tmp_path, arm):
     assert len(tasks) == (6 if arm.endswith("-sized") else 3)
     if arm.startswith("prepared"):
         assert stats["driver_index_searches"] == 1
-        assert worker_searches == 0
+        assert sum(worker_searches) == 0
         assert stats["selection_bytes"] > 0
+    elif arm.startswith("task-"):
+        # Scan tasks report no statistics.
+        assert set(worker_searches) == {None}
     else:
         assert stats["driver_index_searches"] == 0
-        assert worker_searches > 0
+        assert sum(worker_searches) > 0
     assert actor.readers == {}
 
 
@@ -1240,11 +1250,18 @@ def test_baseline_runs_without_candidate_adapter(tmp_path, monkeypatch):
         plan_tasks(ds, "prepared-fragment", ["id"], "id = 1", 2, 1)
 
 
-def test_sized_arm_names_the_missing_split_planner(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    ("arm", "owner", "name"),
+    [
+        ("worker-sized", lance.LanceScanner, "plan_splits"),
+        ("task-fragment", lance.LanceDataset, "_plan_scan_tasks"),
+    ],
+)
+def test_arm_names_the_missing_lance_api(tmp_path, monkeypatch, arm, owner, name):
     ds = lance.write_dataset(pa.table({"id": range(2)}), tmp_path / "ds")
-    monkeypatch.delattr(lance.LanceScanner, "plan_splits", raising=False)
-    with pytest.raises(RuntimeError, match="plan_splits"):
-        plan_tasks(ds, "worker-sized", ["id"], "id = 1", 2, 1)
+    monkeypatch.delattr(owner, name, raising=False)
+    with pytest.raises(RuntimeError, match=f"{owner.__name__}.{name}"):
+        plan_tasks(ds, arm, ["id"], "id = 1", 2, 1)
 
 
 @requires_native_bench
@@ -1366,19 +1383,22 @@ def test_ray_campaign_and_paired_report(tmp_path, monkeypatch, capsys):
                 "lance_package": build["lance_package"],
                 "native_extension": build["native_artifacts"][0]["path"],
             }
-        case = next(
-            c
-            for c in record["cases"]
-            if c["scan"] == "pruned-broad" and c["arm"] == AVAILABLE_ARMS[-1]
-        )
-        (wave,) = case["waves"]
-        assert len(wave["queries"]) == 2
-        for query in wave["queries"]:
-            assert query["rows"] == case["verified_rows"] > 0
-            assert query["candidate_fragments"] == 2
-            if HAS_NATIVE_BENCH:
-                assert query["residual_fragments"] >= 1
-                assert query["worker_index_searches"] == 0
+        cases = {c["arm"]: c for c in record["cases"] if c["scan"] == "pruned-broad"}
+        for arm in AVAILABLE_ARMS[1:]:
+            (wave,) = cases[arm]["waves"]
+            assert len(wave["queries"]) == 2
+            for query in wave["queries"]:
+                assert query["rows"] == cases[arm]["verified_rows"] > 0
+                if arm == "task-sized":
+                    # Its plan does not expose candidates, and scan tasks
+                    # report no statistics.
+                    assert query["candidate_fragments"] is None
+                    assert query["worker_index_searches"] is None
+                    continue
+                assert query["candidate_fragments"] == 2
+                if arm.startswith("prepared-"):
+                    assert query["residual_fragments"] >= 1
+                    assert query["worker_index_searches"] == 0
     assert len(drivers) == 2
     capsys.readouterr()
     report([str(paths[0])])

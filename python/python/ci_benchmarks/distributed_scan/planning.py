@@ -11,14 +11,19 @@ from importlib import import_module
 
 import lance
 
-ARMS = (
+# The proposed protocol's strategies, which a campaign runs by default.
+DEFAULT_ARMS = (
     "baseline",
     "worker-fragment",
     "worker-sized",
     "prepared-fragment",
     "prepared-sized",
 )
+ARMS = (*DEFAULT_ARMS, "task-fragment", "task-sized")
 DEFAULT_ADAPTER = "lance._distributed_scan_bench"
+# What a worker admits: the size of a scan task payload and the tasks in a plan.
+TASK_MAX_BYTES = 1 << 20
+TASK_MAX_TASKS = 100_000
 
 
 def native_benchmark():
@@ -40,10 +45,57 @@ def native_benchmark():
     return adapter
 
 
+def require_build_support(arm):
+    """Refuse an arm that the imported Lance build cannot run."""
+    if arm.startswith("prepared-"):
+        native_benchmark()
+    if arm.startswith("task-"):
+        owner, name = lance.LanceDataset, "_plan_scan_tasks"
+    elif arm.endswith("-sized"):
+        owner, name = lance.LanceScanner, "plan_splits"
+    else:
+        return
+    if not hasattr(owner, name):
+        raise RuntimeError(
+            f"The {arm} arm needs {owner.__name__}.{name}, which this Lance build "
+            "lacks."
+        )
+
+
 def plan_assignments(dataset, arm, columns, predicate, batch_size, target_rows):
     """Plan once per query, independently of how the runner transports the tasks."""
     if arm not in ARMS:
         raise ValueError(f"unknown benchmark arm {arm!r}")
+    require_build_support(arm)
+    if arm.startswith("task-"):
+        # Lance sizes these tasks itself: one per candidate fragment unless
+        # sized. The payloads do not expose the fragments they read.
+        sized = arm.endswith("-sized")
+        descriptor, payloads = dataset._plan_scan_tasks(
+            columns,
+            None if predicate is None else [predicate],
+            target_rows_per_task=target_rows if sized else None,
+        )
+        assignments = [
+            dict(
+                uri=dataset.uri,
+                version=dataset.version,
+                fragment_ids=None,
+                slices=None,
+                columns=columns,
+                filter=None,
+                batch_size=batch_size,
+                plan=None,
+                scan_task=(descriptor, payload),
+            )
+            for payload in payloads
+        ]
+        return assignments, {
+            "candidate_fragments": None if sized else len(payloads),
+            "driver_index_searches": 0,
+            "residual_fragments": 0,
+            "selection_bytes": 0,
+        }
     options = dict(
         columns=columns,
         filter=predicate,
@@ -54,11 +106,6 @@ def plan_assignments(dataset, arm, columns, predicate, batch_size, target_rows):
     # (fragment_id, row_offset, row_count) slices.
     if arm.endswith("-sized"):
         scanner = dataset.scanner(**options)
-        if not hasattr(scanner, "plan_splits"):
-            raise RuntimeError(
-                f"The {arm} arm needs LanceScanner.plan_splits, which this Lance "
-                "build lacks. Use the per-fragment arms."
-            )
         scopes = [
             (
                 list(dict.fromkeys(s.fragment_id for s in split)),
@@ -93,6 +140,7 @@ def plan_assignments(dataset, arm, columns, predicate, batch_size, target_rows):
             filter=predicate if plan is None else None,
             batch_size=batch_size,
             plan=plan,
+            scan_task=None,
         )
         for (fragment_ids, slices), plan in zip(scopes, plans, strict=True)
     ]
@@ -113,6 +161,13 @@ def plan_tasks(dataset, arm, columns, predicate, batch_size, target_rows):
 
 
 def open_task_reader(dataset, task, callback, fragments=None):
+    if task["scan_task"] is not None:
+        # The entry point takes no batch size, materialization or statistics
+        # callback: the build's defaults apply and `callback` is not called.
+        descriptor, assignment = task["scan_task"]
+        return dataset._execute_scan_task(
+            descriptor, assignment, max_bytes=TASK_MAX_BYTES, max_tasks=TASK_MAX_TASKS
+        )
     if task["plan"] is not None:
         return native_benchmark().read_prepared(
             dataset, task["plan"], task["columns"], task["batch_size"], callback
