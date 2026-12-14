@@ -56,9 +56,6 @@ class ScanActor:
             self.dataset = dataset
             stats = []
             reader = open_task_reader(dataset, task, stats.append)
-            if task["scan_task"] is not None:
-                # Scan tasks report no statistics.
-                stats = None
             self.readers[query_id] = (reader, stats, 0.0)
 
         reader, stats, active = self.readers[query_id]
@@ -67,20 +64,17 @@ class ScanActor:
         except StopIteration:
             schema = reader.schema
             self.close(query_id)
-            if stats is None:
-                searches = scan_bytes = rows_scanned = None
-            elif len(stats) != 1:
+            if len(stats) != 1:
                 raise RuntimeError(f"Expected scan statistics, received {len(stats)}")
-            else:
-                searches = stats[0].all_counts.get("scalar_index_evaluations", 0)
-                scan_bytes = stats[0].bytes_read
-                rows_scanned = stats[0].all_counts.get("rows_scanned", 0)
+            observation = stats[0]
             return None, {
                 "schema": schema,
                 "active_s": active + time.perf_counter() - started,
-                "index_searches": searches,
-                "scan_bytes": scan_bytes,
-                "rows_scanned": rows_scanned,
+                "index_searches": observation.all_counts.get(
+                    "scalar_index_evaluations", 0
+                ),
+                "scan_bytes": observation.bytes_read,
+                "rows_scanned": observation.all_counts.get("rows_scanned", 0),
             }
         self.readers[query_id] = (reader, stats, active + time.perf_counter() - started)
         return batch, None

@@ -117,10 +117,10 @@ eight actors also matched its schema and unordered rows for every query.
 | `task-fragment` | Plan one scan task per candidate fragment with `_plan_scan_tasks` and send the shared descriptor with each task's assignment | Run the task with `_execute_scan_task`, which applies every predicate |
 | `task-sized` | Plan the same scan with a cap on each task's physical rows | Run the task the same way |
 
-The baseline, worker and prepared strategies share the same
-early-materialization setting and batch size. A scan task reads with the
-build's defaults for both and reports no scan statistics, so its worker index
-searches, scan bytes and scanned rows are empty.
+All strategies use the same batch size and early materialization. The task
+arms require a build whose `_execute_scan_task` accepts `batch_size`,
+`late_materialization` and `scan_stats_callback`. The workers report index
+searches, scan bytes and scanned rows for each fully consumed task.
 The Ray campaign uses round-robin assignment and one outstanding Arrow batch
 request per actor and query. Each prepared task carries a snapshot-bound filtered-read
 protobuf. An explicit empty selection produces an empty stream. Early

@@ -162,11 +162,15 @@ def plan_tasks(dataset, arm, columns, predicate, batch_size, target_rows):
 
 def open_task_reader(dataset, task, callback, fragments=None):
     if task["scan_task"] is not None:
-        # The entry point takes no batch size, materialization or statistics
-        # callback: the build's defaults apply and `callback` is not called.
         descriptor, assignment = task["scan_task"]
         return dataset._execute_scan_task(
-            descriptor, assignment, max_bytes=TASK_MAX_BYTES, max_tasks=TASK_MAX_TASKS
+            descriptor,
+            assignment,
+            max_bytes=TASK_MAX_BYTES,
+            max_tasks=TASK_MAX_TASKS,
+            batch_size=task["batch_size"],
+            late_materialization=False,
+            scan_stats_callback=callback,
         )
     if task["plan"] is not None:
         return native_benchmark().read_prepared(

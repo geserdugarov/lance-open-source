@@ -113,12 +113,9 @@ def run_query(
                     raise AssertionError("Tasks returned different schemas")
                 schema = end["schema"]
                 task_times.append(end["active_s"])
-                if end["index_searches"] is None:
-                    searches = scan_bytes = rows_scanned = None
-                else:
-                    searches += end["index_searches"]
-                    scan_bytes += end["scan_bytes"]
-                    rows_scanned += end["rows_scanned"]
+                searches += end["index_searches"]
+                scan_bytes += end["scan_bytes"]
+                rows_scanned += end["rows_scanned"]
                 if queues[i]:
                     submit(i, queues[i].popleft())
         else:

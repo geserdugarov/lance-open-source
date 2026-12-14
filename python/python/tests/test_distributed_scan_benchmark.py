@@ -1193,9 +1193,6 @@ def test_task_execution_pins_snapshot_and_row_domain(tmp_path, arm):
         assert stats["driver_index_searches"] == 1
         assert sum(worker_searches) == 0
         assert stats["selection_bytes"] > 0
-    elif arm.startswith("task-"):
-        # Scan tasks report no statistics.
-        assert set(worker_searches) == {None}
     else:
         assert stats["driver_index_searches"] == 0
         assert sum(worker_searches) > 0
@@ -1307,14 +1304,20 @@ def test_preparation_preserves_uncovered_filters(tmp_path, coverage, residuals):
     )
 
 
-@requires_plan_splits
-def test_worker_reads_only_assigned_physical_range(tmp_path):
+@pytest.mark.parametrize(
+    "arm",
+    [
+        pytest.param("worker-sized", marks=requires_plan_splits),
+        pytest.param("task-sized", marks=requires_scan_tasks),
+    ],
+)
+def test_worker_reads_only_assigned_physical_range(tmp_path, arm):
     from ci_benchmarks.distributed_scan.ray_worker import ScanActor
 
     ds = lance.write_dataset(
         pa.table({"id": range(40)}), tmp_path / "ranges", max_rows_per_file=20
     )
-    tasks, _ = plan_tasks(ds, "worker-sized", ["id"], "id >= 0", 8, 7)
+    tasks, _ = plan_tasks(ds, arm, ["id"], "id >= 0", 3, 7)
     actor = ScanActor()
     actor.reset()
     scanned = []
@@ -1325,6 +1328,7 @@ def test_worker_reads_only_assigned_physical_range(tmp_path):
             if end is not None:
                 scanned.append(end["rows_scanned"])
                 break
+            assert batch.num_rows <= 3
             ids.extend(batch.column("id").to_pylist())
             task = None
     assert scanned == [7, 7, 6, 7, 7, 6]
@@ -1390,12 +1394,11 @@ def test_ray_campaign_and_paired_report(tmp_path, monkeypatch, capsys):
             for query in wave["queries"]:
                 assert query["rows"] == cases[arm]["verified_rows"] > 0
                 if arm == "task-sized":
-                    # Its plan does not expose candidates, and scan tasks
-                    # report no statistics.
+                    # The sized task payload does not expose candidate IDs.
                     assert query["candidate_fragments"] is None
-                    assert query["worker_index_searches"] is None
-                    continue
-                assert query["candidate_fragments"] == 2
+                else:
+                    assert query["candidate_fragments"] == 2
+                assert query["worker_index_searches"] >= 0
                 if arm.startswith("prepared-"):
                     assert query["residual_fragments"] >= 1
                     assert query["worker_index_searches"] == 0
