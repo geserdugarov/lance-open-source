@@ -1,18 +1,22 @@
 # Distributed scan planning
 
 This benchmark compares where Lance evaluates a scalar index and where workers
-apply the remaining predicate.
+apply the remaining predicate. The December 14 exploratory campaign compares
+stock, native-adapter and private scan-task builds from the same Lance base.
 Formal qualification awaits agreement on the workload matrix and thresholds.
-[Proposed protocol](PROTOCOL.md) · [Issue #11499](https://github.com/lance-format/lance/issues/11499)
+The earlier pilot measured a Python allowlist implementation on one host.
+[Exploratory results](results/2026-12-14/README.md) · [Pilot results](results/README.md) · [Proposed protocol](PROTOCOL.md) · [Issue #11499](https://github.com/lance-format/lance/issues/11499)
 
-The placement protocol can also be run with a candidate build on each host.
-[Cross-node checks and protocol](cluster.md)
+The cross-node checks exercised the pilot implementation. The placement
+protocol can also be run with a candidate build on each host. [Cross-node checks and protocol](cluster.md)
 
 ## Reproduce
 
 Commit only Markdown summaries and reproduction instructions under
 `results/`. Keep raw observations and generated CSV reports outside the
-checkout.
+checkout. See the [pilot](results/README.md#reproduce-the-pilot) and
+[three-build campaign](results/2026-12-14/README.md#reproduce-the-measurements)
+for the commands and settings used in each run.
 
 Keep one checkout of this benchmark and a separate checkout for each Lance
 build under test. Set `lance_checkout` to the absolute path of the target
@@ -111,6 +115,22 @@ physical slice bounds, and paired reports from independent Ray processes.
 uv run --no-sync --with 'ray==2.61.0' python -m pytest -q --import-mode=importlib \
     "$bench_checkout/python/python/tests/test_distributed_scan_benchmark.py"
 ```
+
+The December 14 campaign used the harness preserved by the
+[`distributed-scan-harness-11499` tag](https://github.com/geserdugarov/lance-open-source/tree/distributed-scan-harness-11499)
+(`d4c05a77c`). All three `release-with-debug` builds used Lance
+`4e04fbd99` (16.0.0-beta.15) as their base. To repeat the measurements,
+use the [pinned checkouts](results/2026-12-14/README.md#reproduce-the-measurements).
+
+The table gives the results of the test command above with CPython 3.12.13,
+PyArrow 25.0.1 and Ray 2.61.0. Tests requiring an arm from a different build
+were skipped.
+
+| Build | Source commit | Native extension SHA-256 | Passed | Skipped |
+| --- | --- | --- | ---: | ---: |
+| Stock | `4e04fbd99` | `0c6209fd7311308bb0a98fde42ad7043d1ae30e197f785d6870fce19008de4e1` | 112 | 12 |
+| Native adapter | `961d050b4` | `086f9988ff40209f53dec5aa239887302faa1816dc7de71030471a9b5944ae6a` | 119 | 5 |
+| Private scan tasks | `273b55457` | `1ea4a24d8355928462a06c661097eeb4ae3cd8018b4dc026617872c11b0fd099` | 117 | 7 |
 
 ## Strategies
 
