@@ -60,10 +60,10 @@ pub struct TaskPlanOptions {
 /// [`Scanner::plan_splits`](crate::dataset::scanner::Scanner::plan_splits)
 /// returns, so its refusals and its limit of 100,000 splits apply. Each
 /// predicate is resolved and optimized on the coordinator and sent as
-/// Substrait. The descriptor names the table by URI, version, branch and
-/// manifest ETag and carries no storage options. A dataset without a manifest
-/// ETag is refused with [`Error::NotSupported`]: nothing would then tell it
-/// apart from another table written at the same path.
+/// Substrait. The descriptor names the table by URI, version and manifest ETag
+/// and carries no storage options. A dataset without a manifest ETag is
+/// refused with [`Error::NotSupported`]: nothing would then tell it apart from
+/// another table written at the same path.
 ///
 /// ```
 /// # use lance::dataset::scanner::{ExprFilter, SplitOptions, TaskPlanOptions, plan_scan_tasks};
@@ -171,17 +171,10 @@ fn table_identifier(dataset: &Dataset) -> Result<TableIdentifier> {
             dataset.uri()
         )));
     };
-    let (table_root_uri, branch) = dataset
-        .refs
-        .table_root_and_branch()
-        .map(|(root, branch)| (Some(root.to_owned()), Some(branch.to_owned())))
-        .unwrap_or_default();
     Ok(TableIdentifier {
         uri: dataset.uri().to_string(),
         version: dataset.manifest.version,
         manifest_etag: Some(manifest_etag),
-        table_root_uri,
-        branch,
         ..Default::default()
     })
 }
