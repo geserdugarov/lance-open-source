@@ -744,14 +744,16 @@ let plan = plan_scan_tasks(&ds, &TaskPlanOptions {
 let stream = execute_scan_task(&worker_ds, &plan.descriptor, &plan.assignments[0]).await?;
 ```
 
-The descriptor carries no storage options. A worker's dataset must have
-the planned URI, version and manifest ETag, so a table recreated at the
-same path is refused. A handle without a manifest ETag cannot plan or run
-tasks. Workers also refuse an assignment from another plan and an altered
-task before reading. Predicates are optimized once on the coordinator,
-which binds values such as `now()`. They must return a Boolean, call no
-volatile function, reference no system column and cast to no time zone but
-UTC.
+The descriptor carries no storage options. Workers check the URI, version,
+manifest ETag, optional table UUID and any snapshot identity in the plan.
+A handle without a manifest ETag cannot plan or run tasks. If neither a
+table UUID nor a snapshot identity is available, independent stores can
+share the same URI, version and ETag. Workers also reject assignments from
+another plan and altered tasks before reading.
+
+The coordinator optimizes the predicates and binds values such as `now()`
+once for the whole scan. Predicates must return a Boolean, call no volatile
+function, reference no system column and cast to no time zone but UTC.
 
 ### Aggregate scan splits in Rust
 

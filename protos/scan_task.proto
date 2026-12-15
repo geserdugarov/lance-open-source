@@ -5,6 +5,7 @@ syntax = "proto3";
 
 package lance.scan_task;
 
+import "table.proto";
 import "table_identifier.proto";
 
 /* Experimental wire contract for distributed ordinary scans.
@@ -27,6 +28,10 @@ message ScanRequestProto {
    * base schema is the table schema without the columns Substrait cannot type.
    */
   repeated bytes predicates = 3;
+  // Dataset::snapshot_identity, absent when the version has no snapshot identity.
+  optional string snapshot_id = 4;
+  // Persistent table UUID, absent for tables created without one.
+  optional lance.table.UUID table_uuid = 5;
 }
 
 // Shared description of a planned scan, sent unchanged to every reader.

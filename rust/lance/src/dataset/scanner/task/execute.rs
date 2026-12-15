@@ -9,7 +9,6 @@ use arrow_schema::Schema as ArrowSchema;
 use datafusion_expr::utils::conjunction;
 use lance_core::{Error, Result};
 use lance_datafusion::exec::{LanceExecutionOptions, get_session_context};
-use lance_datafusion::pb::TableIdentifier;
 use lance_datafusion::substrait::{parse_substrait, prune_schema_for_substrait};
 
 use super::ScanDescriptor;
@@ -23,14 +22,14 @@ use crate::dataset::scanner::DatasetRecordBatchStream;
 /// Experimental: the planner and the readers must run the same Lance build.
 ///
 /// `dataset` is the reader's own handle, opened with its own storage options
-/// at the planned version. It must have the URI, version and manifest ETag the
-/// plan names, and a handle without an ETag is refused with
-/// [`Error::NotSupported`]. These detect another version and a table rewritten
-/// at the same path, not another store with the same URI, such as a second
-/// `memory://` dataset, so the caller must open the handle on the planned
-/// store. The assignment must hold one unaltered task of the descriptor's task
-/// set. These checks run before any data is read. Dropping the stream cancels
-/// the scan.
+/// at the planned version. Its URI, version, manifest ETag and optional
+/// [table UUID](Dataset::uuid) must match the plan, as must any planned
+/// [snapshot identity](Dataset::snapshot_identity). A handle without an ETag
+/// returns [`Error::NotSupported`]. When both identities are absent, independent
+/// `memory://` stores can share the same URI, version and ETag.
+/// The assignment must hold one unaltered task of the descriptor's task set.
+/// These checks run before any data is read. Dropping the stream cancels the
+/// scan.
 ///
 /// ```
 /// # use futures::TryStreamExt;
@@ -49,9 +48,9 @@ pub async fn execute_scan_task(
 ) -> Result<DatasetRecordBatchStream> {
     let descriptor = ScanDescriptor::decode(descriptor)?;
     let slices = descriptor.decode_assignment(assignment)?;
-    let table = &descriptor.table;
-    check_table(table, dataset)?;
+    check_table(&descriptor, dataset)?;
 
+    let table = &descriptor.table;
     let schema = Arc::new(prune_schema_for_substrait(&ArrowSchema::from(
         dataset.schema(),
     )));
@@ -78,8 +77,9 @@ pub async fn execute_scan_task(
     scanner.try_into_stream().await
 }
 
-/// Check that `dataset` is the table version `table` names.
-fn check_table(table: &TableIdentifier, dataset: &Dataset) -> Result<()> {
+/// Check that `dataset` is the table version named by the descriptor.
+fn check_table(descriptor: &ScanDescriptor, dataset: &Dataset) -> Result<()> {
+    let table = &descriptor.table;
     if dataset.uri() != table.uri || dataset.version_id() != table.version {
         return Err(Error::invalid_input(format!(
             "the supplied dataset is not version {} of dataset {} that the scan was planned on: \
@@ -88,6 +88,25 @@ fn check_table(table: &TableIdentifier, dataset: &Dataset) -> Result<()> {
             table.uri,
             dataset.version_id(),
             dataset.uri()
+        )));
+    }
+    // Another store can repeat the URI, the version and the manifest ETag.
+    let supplied_uuid = dataset.uuid();
+    if supplied_uuid != descriptor.table_uuid {
+        return Err(Error::invalid_input(format!(
+            "the supplied dataset is not version {} of dataset {} that the scan was planned on: \
+             its table UUID is {supplied_uuid:?}, the planned one is {:?}",
+            table.version, table.uri, descriptor.table_uuid
+        )));
+    }
+    let supplied = dataset.snapshot_identity().map(|id| id.to_string());
+    if let Some(planned) = &descriptor.snapshot_id
+        && supplied.as_ref() != Some(planned)
+    {
+        return Err(Error::invalid_input(format!(
+            "the supplied dataset is not version {} of dataset {} that the scan was planned on: \
+             its snapshot identity is {supplied:?}, the planned one is {planned}",
+            table.version, table.uri
         )));
     }
     // URI and version alone do not tell apart two tables written at one path.

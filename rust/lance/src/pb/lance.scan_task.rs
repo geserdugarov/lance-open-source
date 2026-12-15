@@ -16,6 +16,12 @@ pub struct ScanRequestProto {
     /// base schema is the table schema without the columns Substrait cannot type.
     #[prost(bytes = "vec", repeated, tag = "3")]
     pub predicates: ::prost::alloc::vec::Vec<::prost::alloc::vec::Vec<u8>>,
+    /// Dataset::snapshot_identity, absent when the version has no snapshot identity.
+    #[prost(string, optional, tag = "4")]
+    pub snapshot_id: ::core::option::Option<::prost::alloc::string::String>,
+    /// Persistent table UUID, absent for tables created without one.
+    #[prost(message, optional, tag = "5")]
+    pub table_uuid: ::core::option::Option<::lance_table::format::pb::Uuid>,
 }
 impl ::prost::Name for ScanRequestProto {
     const NAME: &'static str = "ScanRequestProto";
