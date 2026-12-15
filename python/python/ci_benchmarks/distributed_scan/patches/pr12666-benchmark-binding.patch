@@ -1,0 +1,178 @@
+diff --git a/python/python/lance/dataset.py b/python/python/lance/dataset.py
+--- a/python/python/lance/dataset.py
++++ b/python/python/lance/dataset.py
+@@ -762,4 +762,34 @@ class LanceDataset(pa.dataset.Dataset):
+         return len(self.describe_indices()) > 0
+
++    def _plan_scan_tasks(
++        self,
++        columns: list[str],
++        predicates: list[str] | None,
++        *,
++        target_rows_per_task: int | None,
++    ) -> tuple[bytes, list[bytes]]:
++        return self._ds.plan_benchmark_scan_tasks(
++            columns, predicates or [], target_rows_per_task
++        )
++
++    def _execute_scan_task(
++        self,
++        descriptor: bytes,
++        assignment: bytes,
++        *,
++        max_bytes: int,
++        max_tasks: int,
++        batch_size: int,
++        late_materialization: bool,
++        scan_stats_callback: Callable[[ScanStatistics], None],
++    ) -> pa.RecordBatchReader:
++        # The PR accepts exactly one task per assignment. Keep the harness's
++        # per-message byte limit at this adapter boundary.
++        if max_tasks < 1 or max(len(descriptor), len(assignment)) > max_bytes:
++            raise ValueError("scan task exceeds the benchmark decode limits")
++        return self._ds.execute_benchmark_scan_task(
++            descriptor, assignment, batch_size, late_materialization, scan_stats_callback
++        )
++
+     def _apply_default_scan_options(
+         self, builder: ScannerBuilder, *, override_nearest: bool = False
+diff --git a/python/python/lance/lance/__init__.pyi b/python/python/lance/lance/__init__.pyi
+--- a/python/python/lance/lance/__init__.pyi
++++ b/python/python/lance/lance/__init__.pyi
+@@ -594,4 +594,15 @@ class _Dataset:
+     def describe_indices(self) -> List[IndexDescription]: ...
+     def remap_row_addrs(self, addrs: pa.Array) -> Optional[pa.Array]: ...
++    def plan_benchmark_scan_tasks(
++        self, columns: list[str], predicates: list[str], max_rows: int | None
++    ) -> tuple[bytes, list[bytes]]: ...
++    def execute_benchmark_scan_task(
++        self,
++        descriptor: bytes,
++        assignment: bytes,
++        batch_size: int,
++        late_materialization: bool,
++        scan_stats_callback: Callable[[Any], None],
++    ) -> pa.RecordBatchReader: ...
+     def scanner(
+         self,
+diff --git a/python/src/dataset.rs b/python/src/dataset.rs
+--- a/python/src/dataset.rs
++++ b/python/src/dataset.rs
+@@ -141,4 +141,6 @@ const LANCE_COMMIT_MESSAGE_KEY: &str = "__lance_commit_message";
+ const INDEX_PROGRESS_QUEUE_SIZE: usize = 1024;
+
++type PyScanTaskPlan = (Py<PyBytes>, Vec<Py<PyBytes>>);
++
+ type PyBlobBytes = Option<Py<PyBytes>>;
+ type PyReadBlob = (u64, PyBlobBytes);
+@@ -1339,4 +1341,62 @@ impl Dataset {
+     }
+
++    #[pyo3(signature = (columns, predicates, max_rows))]
++    fn plan_benchmark_scan_tasks(
++        &self,
++        py: Python<'_>,
++        columns: Vec<String>,
++        predicates: Vec<String>,
++        max_rows: Option<u64>,
++    ) -> PyResult<PyScanTaskPlan> {
++        use lance::dataset::scanner::{SplitOptions, TaskPlanOptions, plan_scan_tasks};
++        let options = TaskPlanOptions {
++            columns,
++            predicates: predicates.into_iter().map(ExprFilter::Sql).collect(),
++            split: SplitOptions {
++                max_rows,
++                max_bytes: None,
++            },
++            ..Default::default()
++        };
++        let plan = rt()
++            .block_on(Some(py), plan_scan_tasks(&self.ds, &options))?
++            .infer_error()?;
++        Ok((
++            PyBytes::new(py, &plan.descriptor).unbind(),
++            plan.assignments
++                .iter()
++                .map(|task| PyBytes::new(py, task).unbind())
++                .collect(),
++        ))
++    }
++
++    fn execute_benchmark_scan_task(
++        &self,
++        py: Python<'_>,
++        descriptor: &[u8],
++        assignment: &[u8],
++        batch_size: usize,
++        late_materialization: bool,
++        scan_stats_callback: Bound<'_, PyAny>,
++    ) -> PyResult<PyArrowType<Box<dyn RecordBatchReader + Send>>> {
++        use lance::dataset::scanner::execute_scan_task_with_settings;
++        let callback = Self::make_scan_stats_callback(scan_stats_callback)?;
++        let stream = rt()
++            .block_on(
++                Some(py),
++                execute_scan_task_with_settings(&self.ds, descriptor, assignment, move |scanner| {
++                    scanner.batch_size(batch_size);
++                    scanner.materialization_style(if late_materialization {
++                        MaterializationStyle::AllLate
++                    } else {
++                        MaterializationStyle::AllEarly
++                    });
++                    scanner.scan_stats_callback(callback);
++                }),
++            )?
++            .infer_error()?;
++        Ok(PyArrowType(Box::new(LanceReader::from_stream(stream))))
++    }
++
+     #[allow(clippy::too_many_arguments)]
+     #[pyo3(signature=(columns=None, columns_with_transform=None, filter=None, search_filter=None, prefilter=None, limit=None, offset=None, nearest=None, batch_size=None, batch_size_bytes=None, io_buffer_size=None, batch_readahead=None, fragment_readahead=None, scan_in_order=None, fragments=None, index_segments=None, with_row_id=None, with_row_address=None, use_stats=None, substrait_filter=None, fast_search=None, full_text_query=None, late_materialization=None, blob_handling=None, use_scalar_index=None, ignored_scalar_indices=None, include_deleted_rows=None, scan_stats_callback=None, strict_batch_size=None, order_by=None, disable_scoring_autoprojection=None, substrait_aggregate=None, row_addr_allowlist=None, row_addr_blocklist=None, minhash_query=None, ordered_results=None, ordered_index=None, fragment_slices=None))]
+diff --git a/rust/lance/src/dataset/scanner.rs b/rust/lance/src/dataset/scanner.rs
+--- a/rust/lance/src/dataset/scanner.rs
++++ b/rust/lance/src/dataset/scanner.rs
+@@ -53,5 +53,8 @@ pub use source::TakeOperation;
+ pub use split::SplitOptions;
+ #[cfg(feature = "substrait")]
+-pub use task::{FragmentScope, ScanTaskPlan, TaskPlanOptions, execute_scan_task, plan_scan_tasks};
++pub use task::{
++    FragmentScope, ScanTaskPlan, TaskPlanOptions, execute_scan_task,
++    execute_scan_task_with_settings, plan_scan_tasks,
++};
+
+ use std::collections::{HashMap, HashSet};
+diff --git a/rust/lance/src/dataset/scanner/task.rs b/rust/lance/src/dataset/scanner/task.rs
+--- a/rust/lance/src/dataset/scanner/task.rs
++++ b/rust/lance/src/dataset/scanner/task.rs
+@@ -23,5 +23,5 @@ mod execute;
+ mod plan;
+
+-pub use execute::execute_scan_task;
++pub use execute::{execute_scan_task, execute_scan_task_with_settings};
+ pub use plan::{FragmentScope, TaskPlanOptions, plan_scan_tasks};
+
+diff --git a/rust/lance/src/dataset/scanner/task/execute.rs b/rust/lance/src/dataset/scanner/task/execute.rs
+--- a/rust/lance/src/dataset/scanner/task/execute.rs
++++ b/rust/lance/src/dataset/scanner/task/execute.rs
+@@ -47,4 +47,15 @@ pub async fn execute_scan_task(
+     descriptor: &[u8],
+     assignment: &[u8],
++) -> Result<DatasetRecordBatchStream> {
++    execute_scan_task_with_settings(dataset, descriptor, assignment, |_| {}).await
++}
++
++/// Run the same task while configuring local worker read settings for benchmarks.
++#[doc(hidden)]
++pub async fn execute_scan_task_with_settings(
++    dataset: &Dataset,
++    descriptor: &[u8],
++    assignment: &[u8],
++    configure: impl FnOnce(&mut crate::dataset::scanner::Scanner),
+ ) -> Result<DatasetRecordBatchStream> {
+     let descriptor = ScanDescriptor::decode(descriptor)?;
+@@ -76,4 +87,5 @@ pub async fn execute_scan_task(
+     }
+     scanner.with_fragment_slices(&slices).await?;
++    configure(&mut scanner);
+     scanner.try_into_stream().await
+ }

@@ -1,11 +1,12 @@
 # Distributed scan planning
 
 This benchmark compares where Lance evaluates a scalar index and where workers
-apply the remaining predicate. The December 14 exploratory campaign compares
-stock, native-adapter and private scan-task builds from the same Lance base.
+apply the remaining predicate. The December 15 rerun compares stock with
+the portable scan tasks from PR #12666 on Lance 16.0.0-beta.18. The
+December 14 exploratory campaign also measured a native adapter.
 Formal qualification awaits agreement on the workload matrix and thresholds.
 The earlier pilot measured a Python allowlist implementation on one host.
-[Exploratory results](results/2026-12-14/README.md) · [Pilot results](results/README.md) · [Proposed protocol](PROTOCOL.md) · [Issue #11499](https://github.com/lance-format/lance/issues/11499)
+[Stock vs. PR #12666](results/2026-12-15-pr12666/README.md) · [Three-build exploratory results](results/2026-12-14/README.md) · [Pilot results](results/README.md) · [Proposed protocol](PROTOCOL.md) · [Issue #11499](https://github.com/lance-format/lance/issues/11499)
 
 The cross-node checks exercised the pilot implementation. The placement
 protocol can also be run with a candidate build on each host. [Cross-node checks and protocol](cluster.md)
@@ -14,7 +15,8 @@ protocol can also be run with a candidate build on each host. [Cross-node checks
 
 Commit only Markdown summaries and reproduction instructions under
 `results/`. Keep raw observations and generated CSV reports outside the
-checkout. See the [pilot](results/README.md#reproduce-the-pilot) and
+checkout. See the [stock and PR rerun](results/2026-12-15-pr12666/README.md#reproduce-the-comparison),
+[pilot](results/README.md#reproduce-the-pilot) and
 [three-build campaign](results/2026-12-14/README.md#reproduce-the-measurements)
 for the commands and settings used in each run.
 
@@ -115,6 +117,9 @@ physical slice bounds, and paired reports from independent Ray processes.
 uv run --no-sync --with 'ray==2.61.0' python -m pytest -q --import-mode=importlib \
     "$bench_checkout/python/python/tests/test_distributed_scan_benchmark.py"
 ```
+
+The [December 15 build verification](results/2026-12-15-pr12666/README.md#builds-and-verification)
+records the revisions, binary hashes and test results for stock and PR #12666.
 
 The December 14 campaign used the harness preserved by the
 [`distributed-scan-harness-11499` tag](https://github.com/geserdugarov/lance-open-source/tree/distributed-scan-harness-11499)
