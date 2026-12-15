@@ -21,6 +21,13 @@ longer than stock in all five repetitions on 13 matrix workloads. Nine of
 those 13 passed both control checks on both builds.
 [P95 by workload](matched-p95.md)
 
+A per-fragment scan task reads its fragment as a slice. In a single-process
+probe on the stock build, a slice over a whole fragment took 1.106–1.825
+times as long as a scan of that fragment on fixtures with a BTree, and
+1.036–1.039 times without one. On the PR build, running the slice as a scan
+task added at most 0.07 ms per task. Both sized strategies read slices on
+both builds. [Whole-fragment slice probe](slice-probe.md)
+
 ## P95 by strategy
 
 The denominator in this table is each build's own per-fragment baseline.
