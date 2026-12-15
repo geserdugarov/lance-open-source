@@ -745,12 +745,12 @@ let stream = execute_scan_task(&worker_ds, &plan.descriptor, &plan.assignments[0
 ```
 
 The descriptor carries no storage options. A worker's dataset must have
-the planned URI, version, branch and manifest ETag, so a table recreated at
-the same path is refused. A handle without a manifest ETag cannot plan or
-run tasks. Workers also refuse an assignment from another plan and an
-altered task before reading. Predicates are optimized once on the
-coordinator, which binds values such as `now()`. They must return a
-Boolean, call no volatile function and reference no system column.
+the planned URI, version and manifest ETag, so a table recreated at the
+same path is refused. A handle without a manifest ETag cannot plan or run
+tasks. Workers also refuse an assignment from another plan and an altered
+task before reading. Predicates are optimized once on the coordinator,
+which binds values such as `now()`. They must return a Boolean, call no
+volatile function and reference no system column.
 
 ### Count matches while reading a page in Rust
 

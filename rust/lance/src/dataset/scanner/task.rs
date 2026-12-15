@@ -595,9 +595,9 @@ mod tests {
         );
     }
 
-    // The branch's own path opens the same manifest outside the branch scope.
+    // A branch has its own URI, which tells its version 1 from the root's.
     #[tokio::test]
-    async fn refuses_a_branch_opened_outside_its_scope() {
+    async fn runs_branch_tasks_on_the_branch_alone() {
         let dir = TempStdDir::default();
         let mut root = Dataset::write(ids(0, 10), dir.to_str().unwrap(), None)
             .await
@@ -608,26 +608,23 @@ mod tests {
             panic!("expected one task, got {}", plan.assignments.len());
         };
 
-        let scoped = DatasetBuilder::from_uri(root.uri())
+        let reader = DatasetBuilder::from_uri(root.uri())
             .with_branch("dev", Some(1))
             .load()
             .await
             .unwrap();
-        let rows = sorted_by_id(&execute(&scoped, &plan.descriptor, assignment).await);
+        let rows = sorted_by_id(&execute(&reader, &plan.descriptor, assignment).await);
         assert_eq!(rows.num_rows(), 10);
 
-        let unscoped = DatasetBuilder::from_uri(branch.uri())
-            .with_base_store_params(root.uri(), Default::default())
-            .load()
-            .await
-            .unwrap();
-        let err = execute_err(&unscoped, &plan.descriptor, assignment).await;
+        let err = execute_err(&root, &plan.descriptor, assignment).await;
         assert!(
             matches!(err, Error::InvalidInput { .. })
-                && err.to_string().contains("branch scope")
                 && err
                     .to_string()
-                    .contains(&format!("version 1 of dataset {}", branch.uri())),
+                    .contains(&format!("version 1 of dataset {}", branch.uri()))
+                && err
+                    .to_string()
+                    .contains(&format!("it is version 1 of dataset {}", root.uri())),
             "{err}"
         );
     }
@@ -643,13 +640,15 @@ mod tests {
         let [assignment] = plan.assignments.as_slice() else {
             panic!("expected one task, got {}", plan.assignments.len());
         };
-        let planned = format!("'{}' version 1", original.uri());
+        let planned = format!("version 1 of dataset {}", original.uri());
 
         let mut appended = original.clone();
         appended.append(ids(40, 40), None).await.unwrap();
         let err = execute_err(&appended, &plan.descriptor, assignment).await;
         assert!(
-            matches!(err, Error::InvalidInput { .. }) && err.to_string().contains(&planned),
+            matches!(err, Error::InvalidInput { .. })
+                && err.to_string().contains(&planned)
+                && err.to_string().contains("it is version 2"),
             "{err}"
         );
 
@@ -676,9 +675,8 @@ mod tests {
         let err = execute_err(&recreated, &plan.descriptor, assignment).await;
         assert!(
             matches!(err, Error::InvalidInput { .. })
-                && err
-                    .to_string()
-                    .contains(&format!("version 1 of dataset {}", original.uri())),
+                && err.to_string().contains(&planned)
+                && err.to_string().contains("its manifest ETag is"),
             "{err}"
         );
     }

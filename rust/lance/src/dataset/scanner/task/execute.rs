@@ -15,7 +15,6 @@ use lance_datafusion::substrait::{parse_substrait, prune_schema_for_substrait};
 use super::ScanDescriptor;
 use crate::Dataset;
 use crate::dataset::scanner::DatasetRecordBatchStream;
-use crate::io::exec::table_identifier::resolve_dataset;
 
 /// Stream the rows of the task in `assignment`, one of the assignments that
 /// [`plan_scan_tasks`](crate::dataset::scanner::plan_scan_tasks) encoded with
@@ -24,8 +23,8 @@ use crate::io::exec::table_identifier::resolve_dataset;
 /// Experimental: the planner and the readers must run the same Lance build.
 ///
 /// `dataset` is the reader's own handle, opened with its own storage options
-/// at the planned version. It must have the URI, version, branch and manifest
-/// ETag the plan names, and a handle without an ETag is refused with
+/// at the planned version. It must have the URI, version and manifest ETag the
+/// plan names, and a handle without an ETag is refused with
 /// [`Error::NotSupported`]. The assignment must hold one unaltered task of the
 /// descriptor's task set. These checks run before any data is read. Dropping
 /// the stream cancels the scan.
@@ -48,7 +47,7 @@ pub async fn execute_scan_task(
     let descriptor = ScanDescriptor::decode(descriptor)?;
     let slices = descriptor.decode_assignment(assignment)?;
     let table = &descriptor.table;
-    check_table(table, dataset).await?;
+    check_table(table, dataset)?;
 
     let schema = Arc::new(prune_schema_for_substrait(&ArrowSchema::from(
         dataset.schema(),
@@ -77,16 +76,17 @@ pub async fn execute_scan_task(
 }
 
 /// Check that `dataset` is the table version `table` names.
-async fn check_table(table: &TableIdentifier, dataset: &Dataset) -> Result<()> {
-    resolve_dataset(Some(Arc::new(dataset.clone())), Some(table))
-        .await
-        .map_err(|err| {
-            Error::invalid_input(format!(
-                "the supplied dataset is not version {} of dataset {} that the scan was planned \
-                 on: {err}",
-                table.version, table.uri
-            ))
-        })?;
+fn check_table(table: &TableIdentifier, dataset: &Dataset) -> Result<()> {
+    if dataset.uri() != table.uri || dataset.version_id() != table.version {
+        return Err(Error::invalid_input(format!(
+            "the supplied dataset is not version {} of dataset {} that the scan was planned on: \
+             it is version {} of dataset {}",
+            table.version,
+            table.uri,
+            dataset.version_id(),
+            dataset.uri()
+        )));
+    }
     // URI and version alone do not tell apart two tables written at one path.
     match (&table.manifest_etag, &dataset.manifest_location().e_tag) {
         (Some(planned), Some(supplied)) if planned == supplied => Ok(()),
