@@ -162,3 +162,10 @@ readers share counters, so timed storage totals cover the whole case.
 The CSV also reports driver and actor CPU, absolute peak RSS, phase-local
 driver growth when available, task skew and worker index searches.
 [Calibration, paired ratios and decision rule](PROTOCOL.md)
+
+## Earlier measurements
+
+The [pilot](results/README.md), [three-build comparison](results/2026-12-14/README.md),
+[December 15](results/2026-12-15-pr12666/README.md) and
+[December 22](results/2026-12-22-pr12666/README.md) reports each pin the
+runner used for that experiment.
