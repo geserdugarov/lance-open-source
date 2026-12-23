@@ -128,7 +128,10 @@ URI and its own storage options, the columns and an optional filter. It
 sends one request to locate the manifest version and skips the download.
 Such a scan uses no scalar index, bypasses the session caches and rejects
 `_rowoffset`. The bytes are valid only for the same Lance version, and the
-caller must send them to the table they came from. [Partial table state](../../rust/lance/src/dataset/scanner/partial_state.rs) · [Example](../../docs/src/guide/read_and_write.md#scan-splits-from-a-partial-table-state-in-rust)
+caller must send them to the table they came from. Serialization rejects a
+slice of a fragment missing from the snapshot, and one past its fragment's
+end when the manifest has a trusted physical row count, which needs a writer
+version. [Partial table state](../../rust/lance/src/dataset/scanner/partial_state.rs) · [Example](../../docs/src/guide/read_and_write.md#scan-splits-from-a-partial-table-state-in-rust)
 
 For Torch input, `lance.torch.data.LanceDataset` can project nested
 fields and metadata such as `_rowid`. When `default_scan_options` select
