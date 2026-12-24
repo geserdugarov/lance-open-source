@@ -1,0 +1,151 @@
+diff --git a/python/src/dataset.rs b/python/src/dataset.rs
+index cad3f1c82..7968cf03f 100644
+--- a/python/src/dataset.rs
++++ b/python/src/dataset.rs
+@@ -48,6 +48,7 @@ use lance::dataset::rowids::row_ids_to_row_addrs;
+ use lance::dataset::scanner::{
+     AggregateExpr, ColumnOrdering, DatasetRecordBatchStream, ExecutionStatsCallback, ExprFilter,
+     MaterializationStyle, OrderedIndexMode, RowAddrMask, RowAddrTreeMap, ScalarIndexPolicy,
++    partial_state_scanner,
+ };
+ use lance::dataset::statistics::{DataStatistics, DatasetStatisticsExt};
+ use lance::dataset::{
+@@ -298,6 +299,18 @@ fn convert_reader(reader: &Bound<PyAny>) -> PyResult<Box<dyn RecordBatchReader +
+     }
+ }
+
++// Keep the store alive for I/O accounting without giving the worker a
++// dataset handle backed by an incomplete manifest.
++#[pyclass(skip_from_py_object)]
++struct PartialScanIo(Arc<lance_io::storage::Storage>);
++
++#[pymethods]
++impl PartialScanIo {
++    fn io_stats_incremental(&self) -> IoStats {
++        IoStats::from_lance(self.0.io_stats_incremental())
++    }
++}
++
+ /// Lance Dataset that will be wrapped by another class in Python
+ #[pyclass(name = "_Dataset", module = "_lib", from_py_object)]
+ #[derive(Clone)]
+@@ -1482,6 +1495,57 @@ impl Dataset {
+         PyBytes::new(py, &manifest_bytes).into()
+     }
+
++    fn serialize_partial_state(
++        &self,
++        py: Python<'_>,
++        slices: Vec<(u32, u64, u64)>,
++    ) -> PyResult<Py<PyBytes>> {
++        let slices = crate::scanner::fragment_slices(slices);
++        let state = py
++            .detach(|| self.ds.serialize_partial_state(&slices))
++            .infer_error()?;
++        Ok(PyBytes::new(py, &state).unbind())
++    }
++
++    /// Returns the store's counters, the I/O of opening the table from the
++    /// state, and the reader.
++    #[staticmethod]
++    #[pyo3(signature = (uri, session, state, columns, filter, batch_size, scan_stats_callback))]
++    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
++    fn scan_partial_state(
++        py: Python<'_>,
++        uri: &str,
++        session: Session,
++        state: &[u8],
++        columns: Vec<String>,
++        filter: Option<&str>,
++        batch_size: usize,
++        scan_stats_callback: Bound<'_, PyAny>,
++    ) -> PyResult<(
++        PartialScanIo,
++        IoStats,
++        PyArrowType<Box<dyn RecordBatchReader + Send>>,
++    )> {
++        let callback = Self::make_scan_stats_callback(scan_stats_callback)?;
++        let builder = DatasetBuilder::from_uri(uri).with_session(session.inner);
++        let (store, open_io, stream) = rt()
++            .block_on(Some(py), async move {
++                let (mut scanner, store) =
++                    partial_state_scanner(builder, state, &columns, filter).await?;
++                let open_io = store.io_stats_incremental();
++                scanner.batch_size(batch_size);
++                scanner.materialization_style(MaterializationStyle::AllEarly);
++                scanner.scan_stats_callback(callback);
++                Ok::<_, Error>((store, open_io, scanner.try_into_stream().await?))
++            })?
++            .infer_error()?;
++        Ok((
++            PartialScanIo(store),
++            IoStats::from_lance(open_io),
++            PyArrowType(Box::new(LanceReader::from_stream(stream))),
++        ))
++    }
++
+     /// Get base paths from the manifest.
+     ///
+     /// Returns a dictionary mapping base_id to DatasetBasePath objects.
+diff --git a/rust/lance/src/dataset/scanner.rs b/rust/lance/src/dataset/scanner.rs
+index 31a9f0354..0f7ae2dda 100644
+--- a/rust/lance/src/dataset/scanner.rs
++++ b/rust/lance/src/dataset/scanner.rs
+@@ -53,7 +53,7 @@ pub use pagination::{
+     compute_query_fingerprint, decode_page_token, decode_page_token_snapshot_version,
+     encode_page_token,
+ };
+-pub use partial_state::scan_partial_state;
++pub use partial_state::{partial_state_scanner, scan_partial_state};
+ pub use source::TakeOperation;
+ pub use split::{IndexSplitPolicy, SplitOptions};
+
+diff --git a/rust/lance/src/dataset/scanner/partial_state.rs b/rust/lance/src/dataset/scanner/partial_state.rs
+index 5fad20214..4c0c49cc3 100644
+--- a/rust/lance/src/dataset/scanner/partial_state.rs
++++ b/rust/lance/src/dataset/scanner/partial_state.rs
+@@ -7,13 +7,14 @@ use std::sync::Arc;
+
+ use lance_core::ROW_OFFSET;
+ use lance_core::utils::address::RowAddress;
++use lance_io::storage::Storage;
+ use lance_table::format::pb;
+ use lance_table::io::commit::ManifestNamingScheme;
+ use lance_table_runtime::fragment::trusted_manifest_physical_rows;
+ use prost::Message;
+ use roaring::RoaringBitmap;
+
+-use super::{DatasetRecordBatchStream, FragmentSlice};
++use super::{DatasetRecordBatchStream, FragmentSlice, Scanner};
+ use crate::dataset::builder::DatasetBuilder;
+ use crate::io::exec::Planner;
+ use crate::{Dataset, Error, Result};
+@@ -175,6 +176,19 @@ pub async fn scan_partial_state<T: AsRef<str>>(
+     columns: &[T],
+     filter: Option<&str>,
+ ) -> Result<DatasetRecordBatchStream> {
++    let (scanner, _) = partial_state_scanner(builder, state, columns, filter).await?;
++    scanner.try_into_stream().await
++}
++
++/// Expose the scanner before execution so the benchmark can match local
++/// read settings and collect the worker's storage counters.
++#[doc(hidden)]
++pub async fn partial_state_scanner<T: AsRef<str>>(
++    builder: DatasetBuilder,
++    state: &[u8],
++    columns: &[T],
++    filter: Option<&str>,
++) -> Result<(Scanner, Arc<Storage>)> {
+     let state = PartialState::decode(state).map_err(|error| {
+         Error::invalid_input(format!(
+             "cannot decode a partial table state of {} bytes: {error}",
+@@ -245,7 +259,7 @@ pub async fn scan_partial_state<T: AsRef<str>>(
+         )));
+     }
+     scanner.with_fragment_slices(&slices).await?;
+-    scanner.try_into_stream().await
++    Ok((scanner, dataset.table_state.storage.clone()))
+ }
+
+ #[cfg(test)]
