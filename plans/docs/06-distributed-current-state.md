@@ -125,7 +125,7 @@ experimental `Dataset::serialize_partial_state` encodes the snapshot with
 only the fragments one split names, together with its slices. The worker
 passes the bytes to `scan_partial_state` with a `DatasetBuilder` for the
 URI and its own storage options, the columns and an optional filter. It
-sends one request to locate the manifest version and skips the download.
+sends no request for the manifest file.
 Such a scan uses no scalar index, bypasses the session caches and rejects
 `_rowoffset`. The bytes are valid only for the same Lance version, and the
 caller must send them to the table they came from. Serialization rejects a
