@@ -165,6 +165,10 @@ driver growth when available, task skew and worker index searches.
 
 ## Earlier measurements
 
+The [December 24 results](results/2026-12-24-pr13567/README.md) and
+[reader checks](results/2026-12-24-pr13567/reader-checks.md) predate the
+removal of per-split manifest requests. Their open I/O describes that build.
+
 The [pilot](results/README.md), [three-build comparison](results/2026-12-14/README.md),
 [December 15](results/2026-12-15-pr12666/README.md) and
 [December 22](results/2026-12-22-pr12666/README.md) reports each pin the
