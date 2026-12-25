@@ -7,6 +7,15 @@ and unordered rows, including duplicates, against an unsplit native scan.
 
 [Proposed protocol](PROTOCOL.md) · [Standalone runner](multiprocessing.md) · [Cross-node checks](cluster.md) · [Issue #11499](https://github.com/lance-format/lance/issues/11499)
 
+The [December 25 report](results/2026-12-25-strategies/README.md) compares
+all strategies on one build. Grouping eight indexed fragments per task
+gave the lowest stress p95. The same cap regressed on broad scans of two
+large fragments. See the [paired results](results/2026-12-25-strategies/matched-p95.md)
+and [partial-state measurements](results/2026-12-25-strategies/partial-state.md).
+That run pins its own harness revision. Its partial readers used a
+benchmark-specific binding that counted storage requests and cached
+nothing between tasks.
+
 ## Strategies
 
 | Strategy | Driver | Worker | Direct comparison |
