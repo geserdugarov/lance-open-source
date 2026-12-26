@@ -1394,6 +1394,7 @@ def _scan_partial_state(
     fragment_readahead: Optional[int] = None,
     io_buffer_size: Optional[int] = None,
     late_materialization: Optional[bool | List[str]] = None,
+    blob_handling: Optional[str] = None,
     scan_stats_callback: Optional[Callable[[ScanStatistics], None]] = None,
 ) -> pa.RecordBatchReader: ...
 def _evaluate_sharding_spec(

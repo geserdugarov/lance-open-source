@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use lance_core::ROW_OFFSET;
-use lance_core::datatypes::Schema;
+use lance_core::datatypes::{BlobHandling, Schema};
 use lance_core::utils::address::RowAddress;
 use lance_table::format::pb;
 use lance_table::io::commit::ManifestNamingScheme;
@@ -68,6 +68,10 @@ pub struct PartialScanOptions {
     pub io_buffer_size: Option<u64>,
     /// Overrides the scanner's materialization heuristic.
     pub late_materialization: Option<LateMaterialization>,
+    /// How blob columns are returned. [`super::SplitOptions::max_bytes`] does
+    /// not count separately stored Blob V2 payloads, so cap splits read as
+    /// binary with `max_rows`.
+    pub blob_handling: Option<BlobHandling>,
     /// Receives execution statistics for this scan.
     pub scan_stats_callback: Option<ExecutionStatsCallback>,
 }
@@ -373,6 +377,9 @@ pub async fn scan_partial_state_with_options<T: AsRef<str>>(
     if let Some(late_materialization) = &options.late_materialization {
         scanner.materialization_style(late_materialization.resolve(dataset.schema())?);
     }
+    if let Some(blob_handling) = &options.blob_handling {
+        scanner.blob_handling(blob_handling.clone());
+    }
     if let Some(callback) = &options.scan_stats_callback {
         scanner.scan_stats_callback(callback.clone());
     }
@@ -382,23 +389,28 @@ pub async fn scan_partial_state_with_options<T: AsRef<str>>(
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroUsize;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use arrow_array::RecordBatch;
     use arrow_array::cast::AsArray;
     use arrow_array::types::Int32Type;
+    use arrow_array::{Int32Array, RecordBatch, RecordBatchIterator};
+    use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
     use arrow_select::concat::concat_batches;
     use futures::TryStreamExt;
     use lance_core::utils::tempfile::TempStrDir;
     use lance_datagen::{BatchCount, RowCount, array, gen_batch};
+    use lance_file::version::LanceFileVersion;
     use lance_index::IndexType;
     use lance_index::scalar::ScalarIndexParams;
     use lance_io::local::to_local_path;
     use lance_io::storage::StorageParams;
+    use lance_io::stream::RecordBatchStream;
     use lance_io::utils::tracking_store::IOTracker;
     use rstest::rstest;
 
     use super::*;
+    use crate::blob::{BlobArrayBuilder, BlobFieldOptions, blob_field_with_options};
     use crate::dataset::WriteParams;
     use crate::index::DatasetIndexExt;
     use crate::session::Session;
@@ -518,6 +530,7 @@ mod tests {
             scan_stats_callback: Some(Arc::new(move |_| {
                 reported.fetch_add(1, Ordering::Relaxed);
             })),
+            ..Default::default()
         };
         let mut stream = scan_partial_state_with_options(
             DatasetBuilder::from_uri(&dir),
@@ -535,6 +548,108 @@ mod tests {
         }
         assert_eq!(rows, full_scan_ids(&dataset, Some(FILTER)).await.len());
         assert_eq!(reports.load(Ordering::Relaxed), 1);
+    }
+
+    /// Three 10-row fragments whose Blob V2 values are NULL, empty, inline or
+    /// separate objects under `_blobs/`, with `id` 14 deleted.
+    #[tokio::test]
+    async fn partial_scan_applies_blob_handling() {
+        let dir = TempStrDir::default();
+        let blob_options = BlobFieldOptions::default()
+            .with_inline_size_threshold(4)
+            .with_dedicated_size_threshold(NonZeroUsize::new(4).unwrap());
+        let schema = Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("id", DataType::Int32, false),
+            blob_field_with_options("blob", true, blob_options),
+        ]));
+        let mut blobs = BlobArrayBuilder::new(30);
+        for id in 0..30 {
+            match id % 5 {
+                0 => blobs.push_null(),
+                1 => blobs.push_empty(),
+                2 => blobs.push_bytes(b"tiny"),
+                _ => blobs.push_bytes(format!("dedicated payload {id}")),
+            }
+            .unwrap();
+        }
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from_iter_values(0..30)),
+                blobs.finish().unwrap(),
+            ],
+        )
+        .unwrap();
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(batch)], schema),
+            &dir,
+            Some(WriteParams {
+                max_rows_per_file: 10,
+                data_storage_version: Some(LanceFileVersion::V2_2),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        dataset.delete("id = 14").await.unwrap();
+
+        for (blob_handling, filter) in [
+            (Some(BlobHandling::AllBinary), None),
+            (Some(BlobHandling::AllBinary), Some("id >= 12")),
+            (None, None),
+        ] {
+            let options = PartialScanOptions {
+                blob_handling: blob_handling.clone(),
+                ..Default::default()
+            };
+            let tracker = Arc::new(IOTracker::default());
+            for slice in slices(&dataset) {
+                let mut scanner = dataset.scan();
+                scanner.project(&["id", "blob"]).unwrap();
+                if let Some(filter) = filter {
+                    scanner.filter(filter).unwrap();
+                }
+                if let Some(blob_handling) = &blob_handling {
+                    scanner.blob_handling(blob_handling.clone());
+                }
+                scanner.with_fragment_slices(&[slice]).await.unwrap();
+                let expected = scanner.try_into_batch().await.unwrap();
+                let is_binary = expected["blob"].data_type() == &DataType::LargeBinary;
+                assert_eq!(is_binary, blob_handling.is_some(), "{blob_handling:?}");
+
+                let state = dataset.serialize_partial_state(&[slice]).unwrap();
+                let builder = DatasetBuilder::from_uri(&dir).with_store_params(StorageParams {
+                    backend_wrappers: vec![tracker.clone()],
+                    ..Default::default()
+                });
+                let stream = scan_partial_state_with_options(
+                    builder,
+                    &state,
+                    &["id", "blob"],
+                    filter,
+                    &options,
+                )
+                .await
+                .unwrap();
+                let context = format!("{blob_handling:?}, {filter:?}, {slice:?}");
+                assert_eq!(stream.schema(), expected.schema(), "{context}");
+                let batches = stream.try_collect::<Vec<_>>().await.unwrap();
+                let actual = concat_batches(&expected.schema(), &batches).unwrap();
+                assert_eq!(actual, expected, "{context}");
+            }
+            let requests = tracker.stats().requests;
+            let read = |prefix: &str| {
+                requests
+                    .iter()
+                    .any(|request| request.path.as_ref().contains(prefix))
+            };
+            assert!(!read("_versions/"), "{blob_handling:?}: {requests:?}");
+            assert_eq!(
+                read("_blobs/"),
+                blob_handling.is_some(),
+                "{blob_handling:?}: {requests:?}"
+            );
+        }
     }
 
     #[tokio::test]

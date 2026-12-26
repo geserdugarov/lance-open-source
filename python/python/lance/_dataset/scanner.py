@@ -788,6 +788,15 @@ def serialize_row_addrs(addrs: Iterable[int]) -> bytes:
     return _serialize_row_addrs(list(addrs))
 
 
+def _check_blob_handling(blob_handling: Optional[str]) -> None:
+    allowed = {"all_binary", "blobs_descriptions", "all_descriptions"}
+    if blob_handling is not None and blob_handling not in allowed:
+        raise ValueError(
+            f"Invalid blob_handling: {blob_handling}. Expected one of: "
+            + ", ".join(sorted(allowed))
+        )
+
+
 def scan_partial_state(
     uri: str,
     state: bytes,
@@ -802,6 +811,7 @@ def scan_partial_state(
     fragment_readahead: Optional[int] = None,
     io_buffer_size: Optional[int] = None,
     late_materialization: Optional[bool | List[str]] = None,
+    blob_handling: Optional[str] = None,
     scan_stats_callback: Optional[Callable[[ScanStatistics], None]] = None,
 ) -> pa.RecordBatchReader:
     """Read a split encoded by :meth:`LanceDataset.serialize_partial_state`.
@@ -846,6 +856,10 @@ def scan_partial_state(
     late_materialization : bool or list of str, optional
         As in :meth:`LanceDataset.scanner`. Column names are resolved against
         the encoded snapshot.
+    blob_handling : str, optional
+        As in :meth:`LanceDataset.scanner`. ``max_bytes`` of split planning
+        does not count separately stored Blob V2 payloads, so use ``max_rows``
+        to cap splits read with ``"all_binary"``.
     scan_stats_callback : callable, optional
         Called with the :class:`ScanStatistics` of this scan when it completes.
 
@@ -856,7 +870,8 @@ def scan_partial_state(
     Raises
     ------
     ValueError
-        If ``state`` cannot be decoded or comes from another Lance version.
+        If ``state`` cannot be decoded or comes from another Lance version,
+        or if ``blob_handling`` is not a known value.
     NotImplementedError
         If ``columns`` or ``filter`` refers to ``_rowoffset``.
 
@@ -877,6 +892,7 @@ def scan_partial_state(
     ...     reader.read_all()["id"].to_pylist()
     [2, 5]
     """
+    _check_blob_handling(blob_handling)
     return _scan_partial_state(
         uri,
         state,
@@ -890,6 +906,7 @@ def scan_partial_state(
         fragment_readahead=fragment_readahead,
         io_buffer_size=io_buffer_size,
         late_materialization=late_materialization,
+        blob_handling=blob_handling,
         scan_stats_callback=scan_stats_callback,
     )
 
@@ -1692,16 +1709,7 @@ class ScannerBuilder:
         return self
 
     def blob_handling(self, blob_handling: Optional[str]) -> ScannerBuilder:
-        if blob_handling is None:
-            self._blob_handling = None
-            return self
-
-        allowed = {"all_binary", "blobs_descriptions", "all_descriptions"}
-        if blob_handling not in allowed:
-            raise ValueError(
-                f"Invalid blob_handling: {blob_handling}. Expected one of: "
-                + ", ".join(sorted(allowed))
-            )
+        _check_blob_handling(blob_handling)
         self._blob_handling = blob_handling
         return self
 
