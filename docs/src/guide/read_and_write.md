@@ -969,10 +969,12 @@ snapshot. It also rejects a slice that ends past its fragment when the
 manifest has a trusted physical row count for it, which needs a writer
 version; otherwise the worker does.
 
-The batch size, readahead, I/O buffer, late materialization and
-statistics callback are never encoded in the bytes, so workers can read
-the same state with different settings. Late materialization columns are
-named and resolved against the encoded snapshot.
+The batch size, readahead, I/O buffer, late materialization, blob
+handling (Python and Rust) and statistics callback are never encoded in
+the bytes, so workers can read the same state with different settings.
+Late materialization columns are named and resolved against the encoded
+snapshot. Splits that a worker reads with Blob V2 payloads as binary
+should be capped with `max_rows`, as in [Plan scan splits](#plan-scan-splits).
 
 ### Aggregate scan splits in Rust
 

@@ -7470,6 +7470,35 @@ def test_scan_partial_state_errors(tmp_path: Path):
         lance.scan_partial_state(dataset.uri, state, ["_rowoffset"])
 
 
+def test_scan_partial_state_blob_handling(tmp_path: Path):
+    # NULL, empty, inline and dedicated values in each fragment.
+    blobs = lance.blob_array([None, b"", b"tiny", b"dedicated payload"] * 3)
+    field = lance.blob_field(
+        "blob", inline_size_threshold=4, dedicated_size_threshold=4
+    )
+    schema = pa.schema([pa.field("id", pa.int32()), field])
+    data = pa.table({"id": pa.array(range(12), pa.int32()), "blob": blobs}, schema)
+    dataset = lance.write_dataset(
+        data, tmp_path, max_rows_per_file=4, data_storage_version="2.2"
+    )
+    dataset.delete("id = 7")
+    columns = ["id", "blob"]
+    splits = dataset.scanner(columns=columns).plan_splits(max_rows=3)
+    assert len(splits) > 1
+    for split in splits:
+        state = dataset.serialize_partial_state(split)
+        reader = lance.scan_partial_state(
+            dataset.uri, state, columns, blob_handling="all_binary"
+        )
+        expected = dataset.to_table(
+            columns=columns, fragment_slices=split, blob_handling="all_binary"
+        )
+        assert expected.schema.field("blob").type == pa.large_binary()
+        assert reader.read_all() == expected
+    with pytest.raises(ValueError, match="Invalid blob_handling: bogus. Expected"):
+        lance.scan_partial_state(dataset.uri, state, columns, blob_handling="bogus")
+
+
 def _substrait_aggregate(table, sql):
     from datafusion import SessionContext
     from datafusion.substrait import Plan, Producer

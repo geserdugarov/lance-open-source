@@ -39,6 +39,7 @@ use lance::dataset::scanner::{
     scan_partial_state_with_options,
 };
 use lance_arrow::RecordBatchExt;
+use lance_core::datatypes::BlobHandling;
 use lance_index::scalar::FullTextSearchQuery;
 use lance_index::scalar::inverted::DocumentGranularity;
 use lance_index::scalar::inverted::query::Occur;
@@ -51,7 +52,9 @@ use lance_index::vector::{
 };
 use lance_io::stream::reader_to_stream;
 use lance_linalg::distance::MetricType;
-use pyo3::exceptions::{PyKeyError, PyNotImplementedError, PyRuntimeError, PyValueError};
+use pyo3::exceptions::{
+    PyKeyError, PyNotImplementedError, PyRuntimeError, PyTypeError, PyValueError,
+};
 use pyo3::prelude::*;
 use pyo3::pyclass;
 use pyo3::types::{PyBytes, PyDict};
@@ -111,6 +114,20 @@ pub(crate) fn fragment_slices(slices: Vec<(u32, u64, u64)>) -> Vec<FragmentSlice
             row_count,
         })
         .collect()
+}
+
+pub(crate) fn parse_blob_handling(blob_handling: &Bound<'_, PyAny>) -> PyResult<BlobHandling> {
+    let Ok(handling) = blob_handling.extract::<String>() else {
+        return Err(PyTypeError::new_err("blob_handling must be a str"));
+    };
+    match handling.as_str() {
+        "all_binary" => Ok(BlobHandling::AllBinary),
+        "blobs_descriptions" => Ok(BlobHandling::BlobsDescriptions),
+        "all_descriptions" => Ok(BlobHandling::AllDescriptions),
+        other => Err(PyValueError::new_err(format!(
+            "Invalid blob_handling: {other}. Expected one of: all_binary, blobs_descriptions, all_descriptions"
+        ))),
+    }
 }
 
 fn index_split_policy(
@@ -582,7 +599,7 @@ pub fn serialize_row_addrs(py: Python<'_>, addrs: Vec<u64>) -> PyResult<Py<PyByt
 }
 
 #[pyfunction(name = "_scan_partial_state")]
-#[pyo3(signature = (uri, state, columns, filter=None, *, storage_options=None, base_store_params=None, session=None, batch_size=None, batch_readahead=None, fragment_readahead=None, io_buffer_size=None, late_materialization=None, scan_stats_callback=None))]
+#[pyo3(signature = (uri, state, columns, filter=None, *, storage_options=None, base_store_params=None, session=None, batch_size=None, batch_readahead=None, fragment_readahead=None, io_buffer_size=None, late_materialization=None, blob_handling=None, scan_stats_callback=None))]
 #[allow(clippy::too_many_arguments)]
 pub fn scan_partial_state(
     py: Python<'_>,
@@ -598,6 +615,7 @@ pub fn scan_partial_state(
     fragment_readahead: Option<usize>,
     io_buffer_size: Option<u64>,
     late_materialization: Option<Bound<'_, PyAny>>,
+    blob_handling: Option<Bound<'_, PyAny>>,
     scan_stats_callback: Option<Bound<'_, PyAny>>,
 ) -> PyResult<PyArrowType<Box<dyn RecordBatchReader + Send>>> {
     let mut builder = DatasetBuilder::from_uri(uri);
@@ -637,6 +655,10 @@ pub fn scan_partial_state(
         fragment_readahead,
         io_buffer_size,
         late_materialization,
+        blob_handling: blob_handling
+            .as_ref()
+            .map(parse_blob_handling)
+            .transpose()?,
         scan_stats_callback: scan_stats_callback
             .map(Dataset::make_scan_stats_callback)
             .transpose()?,
