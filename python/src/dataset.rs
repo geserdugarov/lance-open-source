@@ -70,7 +70,6 @@ use lance::index::{
 use lance::{dataset::builder::DatasetBuilder, index::vector::IndexFileVersion};
 use lance_arrow::as_fixed_size_list_array;
 use lance_core::Error;
-use lance_core::datatypes::BlobHandling;
 use lance_core::memory::MemorySnapshot;
 use lance_encoding::decoder::DecoderConfig;
 use lance_file::reader::FileReaderOptions;
@@ -1812,22 +1811,7 @@ impl Dataset {
         }
 
         if let Some(blob_handling) = blob_handling {
-            let handling = if let Ok(handling) = blob_handling.extract::<String>() {
-                match handling.as_str() {
-                    "all_binary" => BlobHandling::AllBinary,
-                    "blobs_descriptions" => BlobHandling::BlobsDescriptions,
-                    "all_descriptions" => BlobHandling::AllDescriptions,
-                    other => {
-                        return Err(PyValueError::new_err(format!(
-                            "Invalid blob_handling: {other}. Expected one of: all_binary, blobs_descriptions, all_descriptions"
-                        )));
-                    }
-                }
-            } else {
-                return Err(PyTypeError::new_err("blob_handling must be a str"));
-            };
-
-            scanner.blob_handling(handling);
+            scanner.blob_handling(crate::scanner::parse_blob_handling(&blob_handling)?);
         }
 
         if let Some(use_scalar_index) = use_scalar_index {
